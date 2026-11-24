@@ -131,9 +131,9 @@ Example response:
   "protocolVersion": "1",
   "source": {
     "project": "PeerLink Servers",
-    "version": "1.7.17-2026112401",
+    "version": "1.7.19-2026112401",
     "license": "AGPL-3.0-only",
-    "source": "https://github.com/simplegear-org/peerlink_servers/tree/source-v1.7.17-2026112401"
+    "source": "https://github.com/simplegear-org/peerlink_servers/tree/source-v1.7.19-2026112401"
   },
   "features": {
     "health": true,
@@ -517,7 +517,7 @@ Signature payload for verification:
    post-backup writes before resuming. Never clear the live volume.
 
 ```bash
-npm install
+npm ci
 npm run start:relay
 ```
 

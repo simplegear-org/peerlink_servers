@@ -1,6 +1,17 @@
 # CHANGELOG
 
 
+## [1.7.19-2026112401] - 2026-11-24
+
+### Changed
+
+- Relay honors signed envelope lifetimes up to 30 days and preserves them
+  across restarts and replica retries. Durable acknowledgements prevent
+  delayed copies of delivered envelopes from returning to the queue.
+- Updated the base stack's request parsing dependencies to address security
+  advisories, including a denial of service in request parsing.
+
+
 ## [1.7.18-2026112401] - 2026-11-24
 
 ### Changed
