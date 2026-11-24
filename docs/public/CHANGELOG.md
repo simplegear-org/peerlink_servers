@@ -1,6 +1,27 @@
 # CHANGELOG
 
 
+## [1.7.18-2026112401] - 2026-11-24
+
+### Changed
+
+- Updated the Push stack's request parsing and authentication dependencies to
+  address security advisories, including a denial of service in request parsing.
+
+
+## [1.7.17-2026112401] - 2026-11-24
+
+### Changed
+
+- Relay now honors signed message lifetimes of up to 30 days. Retries and
+  replica writes preserve the original deadline. Acknowledged messages stay
+  removed after a restart or a delayed replica write.
+- Group message notifications and silent key updates can carry a key version.
+  Silent updates use standard background delivery. APNs VoIP delivery is
+  reserved for incoming calls. Call endings and moderation updates use
+  standard device tokens.
+
+
 ## [1.7.16-2026100702] - 2026-10-07
 
 ### Fixed

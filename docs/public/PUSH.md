@@ -199,12 +199,86 @@ Request body:
 Signature payload:
 `id|from|recipient1,recipient2,...|payloadJson|notificationJson|delivery.standard|delivery.voip|ts`
 
+#### Optional group key version
+
+`payload.keyVersion` is an untrusted positive integer hint, 1 through
+9007199254740991. A JSON integer or its canonical decimal string is accepted.
+PeerLink's current transport stringifies scalars before signing. The signature
+covers that exact normalized input, including the representation of keyVersion.
+Invalid versions return HTTP 400 `{"error":"invalid_payload"}` before fanout
+or event deduplication. Omitting the field preserves legacy request handling.
+The ordinary message/access policy and existing sender/type/scope/lastSeq
+deduplication apply. Use the existing unique message or control ID for lastSeq.
+
+Signed request for a silent key wake (timestamp and credentials are illustrative):
+
+```json
+{
+  "id": "push-1", "from": "sender", "senderUserId": "sender",
+  "recipientUserIds": ["recipient"], "ts": 1741590002123,
+  "payload": {"type":"direct_update","purpose":"control_wakeup","wakeUpOnly":"true","groupId":"g","keyVersion":"7","lastSeq":"control-1"},
+  "delivery": {"standard":true,"voip":false},
+  "signingPub": "<32-byte public key, base64>", "sig": "<Ed25519 signature, base64>"
+}
+```
+
+For a visible group message use a fresh request ID/signature and replace the
+payload with `{"type":"group_update","groupId":"g","keyVersion":"7","lastSeq":"message-1"}`.
+Include `"notification":{"title":"PeerLink","body":"text"}` before signing.
+Allowed versioned payload fields are type, groupId, keyVersion, wakeUpOnly,
+purpose, schemaVersion, senderUserId, directPeerId, lastSeq, relay and servers.
+Only send technical routing metadata. Group keys, fingerprints and user text
+belong inside the encrypted Relay protocol. Clients verify key possession and
+group membership locally. For legacy Push compatibility explicitly request
+standard delivery only and omit notification on service wakes.
+
+Native APNs uses the ordinary app topic. The example wake has push type
+`background`, priority `5` and this complete JSON body:
+
+```json
+{"aps":{"content-available":1},"type":"direct_update","purpose":"control_wakeup","wakeUpOnly":"true","groupId":"g","keyVersion":7,"lastSeq":"control-1"}
+```
+
+FCM HTTP v1 for the same iOS wake uses:
+
+```json
+{"message":{"token":"<FCM token>","data":{"type":"direct_update","purpose":"control_wakeup","wakeUpOnly":"true","groupId":"g","keyVersion":"7","lastSeq":"control-1"},"android":{"priority":"HIGH"},"apns":{"headers":{"apns-push-type":"background","apns-priority":"5"},"payload":{"aps":{"content-available":1}}}}}
+```
+
+Android receives the same FCM message without the `apns` object. A silent
+wake suppresses notification, alert, sound, badge and VoIP even when a sender
+includes a notification or requests VoIP. In signed fanout, `standard:false`
+still disables standard delivery. The bearer-protected generic FCM `/send`
+endpoint accepts the same versioned hint in `data` and forces a key wake to
+background/data-only delivery.
+
+For the visible example, native iOS APNs (`alert`, priority `10`) sends:
+
+```json
+{"type":"group_update","groupId":"g","keyVersion":7,"lastSeq":"message-1","aps":{"alert":{"title":"PeerLink","body":"text"},"sound":"default","badge":1,"mutable-content":1,"content-available":1}}
+```
+
+FCM for iOS sends the following. Android receives the same string data and
+`android: {"priority":"HIGH"}` for existing native presentation.
+
+```json
+{"message":{"token":"<FCM token>","data":{"type":"group_update","groupId":"g","keyVersion":"7","lastSeq":"message-1"},"apns":{"headers":{"apns-push-type":"alert","apns-priority":"10"},"payload":{"aps":{"alert":{"title":"PeerLink","body":"text"},"sound":"default","badge":1,"mutable-content":1,"content-available":1}}}}}
+```
+
+Legacy Push may forward the original string to native APNs. Receivers accept
+both forms and continue normal relay recovery if the hint is absent or missed.
+Server-side request and provider payload-size limits still apply.
+
 Fanout behavior:
 - `delivery.standard` sends to regular message tokens:
   - `apns` -> APNs alert/silent push over native HTTP/2,
   - `fcm` -> FCM push with normalized string `data`.
-- `delivery.voip` sends APNs VoIP to registered `voipToken` devices.
-- The server does not interpret business semantics inside `payload`; it forwards the technical payload and only uses recipients/delivery for routing.
+- `delivery.voip` requests APNs VoIP for incoming `call_invite` events with a
+  caller, call ID and no terminal action. The server verifies the signed
+  request before applying this transport policy. A rejected VoIP route records
+  `voip_requires_call_invite`; standard delivery follows the signed request.
+- Terminal `call_end`, including the legacy invite carrying an end action,
+  uses silent standard delivery on iOS. Moderation updates use standard tokens.
 - For `call_invite` to iOS/macOS targets, standard FCM/APNs delivery is skipped
   only when `delivery.voip=true`, an APNs VoIP topic is configured, and the
   exact target device has an active `voipToken`; CallKit should be driven by the
@@ -227,8 +301,8 @@ Fanout behavior:
   - `[push][access-policy]` after snapshot sync, with `userId`,
     `policyVersion`, `contactsCount`, `blockedCount`, `snapshotHash`, and
     result.
-  - `[push][access-policy][decisions]` during push fanout, with per-recipient
-    `allowed`, `reason`, `policyVersion`, `contactsCount`, and `blockedCount`.
+  - `[push][access-policy][decisions]` during push fanout with aggregate
+    allowed and dropped counts.
   - `[push] standard send skipped ... reason=policy_blocked` when a push is
     dropped by the blocklist.
   - policy decision metrics/logs use distinct `muted_message_peer`,
@@ -424,7 +498,7 @@ APNs VoIP:
 ## Local run
 
 ```bash
-npm install
+npm ci
 npm run start:push
 ```
 
@@ -582,7 +656,7 @@ Delivery latency metric:
 Access-policy stdout diagnostics:
 - `[push][access-policy]` logs accepted/stale snapshot sync without full peer
   lists.
-- `[push][access-policy][decisions]` logs allow/drop reasons during fanout.
+- `[push][access-policy][decisions]` logs allowed and dropped counts during fanout.
 - `[push] standard send skipped ... reason=policy_<reason>` logs actual skipped
   standard push sends.
 

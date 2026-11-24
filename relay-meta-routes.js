@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-export function registerRelayMetaRoutes(app, { sourceMetadata, nowMs }) {
+export function registerRelayMetaRoutes(app, { sourceMetadata, nowMs, maxMessageTtlSeconds }) {
   app.get('/health', (_req, res) => res.json({ ok: true, ts: nowMs(), source: sourceMetadata }));
   app.get('/.well-known/peerlink-source', (_req, res) => res.json(sourceMetadata));
   app.get('/relay/capabilities', (_req, res) => res.json({
@@ -12,10 +12,12 @@ export function registerRelayMetaRoutes(app, { sourceMetadata, nowMs }) {
       // Existing durable replication is safe; routed transfer is intentionally
       // unavailable until its authenticated protocol and authority exist.
       multiReplicaSafe: true,
+      perEnvelopeTtl: true,
       messageTransfer: false,
       blobTransfer: false,
       streamingBlobTransfer: false,
     },
+    limits: { maxMessageTtlSeconds },
     routing: {
       authorityDiscovery: false,
       ready: false,

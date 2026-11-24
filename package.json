@@ -1,6 +1,6 @@
 {
   "name": "peerlink-servers",
-  "version": "1.7.16-2026100702",
+  "version": "1.7.18-2026112401",
   "description": "PeerLink server suite for WebRTC relay, signaling, TURN and proxy",
   "type": "module",
   "license": "AGPL-3.0-only",
@@ -18,10 +18,13 @@
     "test:relay": "node --test tests/relay.test.js"
   },
   "dependencies": {
-    "express": "^5.2.1",
-    "google-auth-library": "^9.15.1",
+    "express": "^5.3.0",
+    "google-auth-library": "^10.9.1",
     "pg": "^8.23.0",
     "uuid": "^13.0.0",
     "ws": "^8.19.0"
+  },
+  "overrides": {
+    "body-parser": "^2.4.0"
   }
 }

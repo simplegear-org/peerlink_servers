@@ -109,7 +109,6 @@ export function createIdentityBindingService({
     }
     if (existing.signingPub !== signingPubB64) {
       logger.warn('[push][identity] signed request rejected for binding mismatch', {
-        peerId,
         source,
       });
       return { ok: false, error: 'identity_binding_mismatch' };

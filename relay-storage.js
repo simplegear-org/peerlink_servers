@@ -20,24 +20,61 @@ function fsyncDirectory(directory) {
 }
 
 class PersistentRelayMap extends Map {
-  constructor(filePath, { encodeValue = (value) => value, decodeValue = (value) => value } = {}) {
+  constructor(filePath, { encodeValue = (value) => value, decodeValue = (value) => value, strict = false } = {}) {
     super();
     this.filePath = filePath;
     this.encodeValue = encodeValue;
     this.decodeValue = decodeValue;
+    this.strict = strict;
     this.#load();
   }
 
   set(key, value) {
+    const existed = this.has(key);
+    const previous = this.get(key);
     super.set(key, value);
-    this.#save();
+    try {
+      this.#save();
+    } catch (error) {
+      if (existed) super.set(key, previous);
+      else super.delete(key);
+      throw error;
+    }
     return this;
   }
 
   delete(key) {
+    const previous = this.get(key);
     const deleted = super.delete(key);
-    if (deleted) this.#save();
+    if (deleted) {
+      try {
+        this.#save();
+      } catch (error) {
+        super.set(key, previous);
+        throw error;
+      }
+    }
     return deleted;
+  }
+
+  // Publish migrations and bulk GC in a single atomic snapshot.
+  rewriteEntries(transform) {
+    const updates = [];
+    for (const [key, value] of this) {
+      const next = transform(key, value);
+      if (next !== value) updates.push([key, value, next]);
+    }
+    if (!updates.length) return;
+    for (const [key, , next] of updates) {
+      if (next === null) super.delete(key);
+      else super.set(key, next);
+    }
+    try {
+      this.#save();
+    } catch (error) {
+      for (const [key, previous] of updates) super.set(key, previous);
+      throw error;
+    }
   }
 
   #load() {
@@ -47,11 +84,16 @@ class PersistentRelayMap extends Map {
       const entries = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
       if (!Array.isArray(entries)) throw new Error('expected entry array');
       for (const entry of entries) {
-        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string') continue;
+        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string') {
+          if (this.strict) throw new Error('invalid entry');
+          continue;
+        }
         const value = this.decodeValue(entry[1], entry[0]);
         if (value !== null) super.set(entry[0], value);
+        else if (this.strict) throw new Error('invalid entry');
       }
     } catch (error) {
+      if (this.strict) throw new Error('retention_snapshot_unreadable');
       console.error(`[relay] could not load ${this.filePath}: ${error.message}`);
     }
   }
@@ -99,7 +141,7 @@ class PersistentRelayMap extends Map {
 
 export class RelayMessageStore extends PersistentRelayMap {
   constructor(dataDir) {
-    super(path.join(dataDir, 'messages.json'));
+    super(path.join(dataDir, 'messages.json'), { strict: true });
   }
 }
 
@@ -130,6 +172,7 @@ export class RelayGroupMembershipStore extends PersistentRelayMap {
 export class RelayAckTombstoneStore extends PersistentRelayMap {
   constructor(dataDir) {
     super(path.join(dataDir, 'ack-tombstones.json'), {
+      strict: true,
       encodeValue: (value) => value,
       decodeValue: (value, key) => {
         if (Number.isFinite(value)) {
@@ -144,10 +187,13 @@ export class RelayAckTombstoneStore extends PersistentRelayMap {
         if (!value || typeof value !== 'object' || !Number.isFinite(value.ackedAtMs)) {
           return null;
         }
+        if (value.retentionVersion !== undefined &&
+            (value.retentionVersion !== 1 || !Number.isSafeInteger(value.expiresAtMs))) return null;
         return {
           recipient: typeof value.recipient === 'string' ? value.recipient : '',
           messageId: typeof value.messageId === 'string' ? value.messageId : '',
           ackedAtMs: value.ackedAtMs,
+          ...(value.retentionVersion === 1 ? { retentionVersion: 1 } : {}),
           expiresAtMs: Number.isFinite(value.expiresAtMs) ? value.expiresAtMs : null,
         };
       },

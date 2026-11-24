@@ -56,9 +56,44 @@ signed owner update restores it. Tune `RELAY_ACK_TOMBSTONE_TTL_SECONDS`,
 `RELAY_GROUP_MEMBERSHIP_EXPIRED_TOMBSTONE_TTL_SECONDS` only when the matching
 retention policy is understood.
 
-Each ACK tombstone records recipient, message id, acknowledgement time and
-expiry time. It blocks a duplicate message store until expiry, survives relay
-restart and is then removed by persistent GC.
+### Signed message retention
+
+Direct STORE and group fanout verify their existing Ed25519 signature, including
+`ts` (Unix milliseconds) and `ttl` (whole seconds). The message admission limit
+is `RELAY_MAX_MESSAGE_TTL_SECONDS`, an integer from 1 through 2592000,
+default 2592000. Invalid configuration stops startup. New requests always
+require TTL. `RELAY_TTL_SECONDS` still defaults to 86400.
+
+The persisted deadline is `expiresAtMs = ts + ttl * 1000`. STORE returns
+HTTP 400 `{"error":"invalid ts/ttl"}` for non-positive, fractional or excessive
+TTL, timestamps over 120 seconds ahead, or a deadline at or before server time.
+Every replica calculates the same deadline from the same signed bytes. A
+duplicate before expiry leaves the first record intact. FETCH prunes at the
+deadline. Senders must keep the original timestamp/signature during replay.
+
+| Client envelope | Signed TTL in seconds |
+| --- | ---: |
+| Encrypted direct groupKey or groupKeyAck | 2592000 |
+| groupKeyRequest or ordinary chat | 86400 |
+
+Relay treats payloads as opaque. Blob uploads (including 30-day prekey bundles),
+media chunks and membership use their existing independent retention policies.
+On upgrade, a queued legacy record still inside its old admission-time retention
+window acquires its original signed deadline. Legacy records without TTL use
+their original insertion time plus the global default. Startup discards expired
+rows and reconciles queued messages covered by persisted ACKs.
+
+ACK writes its tombstone before removing the envelope. For a known message it
+covers the later of the original expiry and acknowledgement time plus
+`RELAY_ACK_TOMBSTONE_TTL_SECONDS` (defaults to the global TTL). For an unknown
+message it covers the larger of the configured tombstone TTL and 30 days plus
+120 seconds of sender clock skew, starting at the earlier of receipt time and
+signed ACK time plus 120 seconds. Repeating a live ACK preserves its deadline.
+Old numeric and object tombstones migrate conservatively from their original
+ACK time. Persistent GC reclaims expired entries. At 100000 live entries a
+new ACK returns retryable HTTP 503 `{"error":"ack capacity reached"}` before
+message removal. Transport ACK acknowledges one recipient's Relay delivery.
+The recipient client owns durable group-key confirmation.
 
 ## Relay HTTP API
 
@@ -94,6 +129,12 @@ Example response:
   "ok": true,
   "service": "peerlink-relay",
   "protocolVersion": "1",
+  "source": {
+    "project": "PeerLink Servers",
+    "version": "1.7.17-2026112401",
+    "license": "AGPL-3.0-only",
+    "source": "https://github.com/simplegear-org/peerlink_servers/tree/source-v1.7.17-2026112401"
+  },
   "features": {
     "health": true,
     "probe": true,
@@ -104,7 +145,18 @@ Example response:
     "groupMembersUpdate": true,
     "blobUpload": true,
     "blobChunkUpload": true,
-    "blobDownload": true
+    "blobDownload": true,
+    "multiReplicaSafe": true,
+    "perEnvelopeTtl": true,
+    "messageTransfer": false,
+    "blobTransfer": false,
+    "streamingBlobTransfer": false
+  },
+  "limits": { "maxMessageTtlSeconds": 2592000 },
+  "routing": {
+    "authorityDiscovery": false,
+    "ready": false,
+    "transferProtocolVersion": null
   },
   "auth": {
     "storeRequiresEd25519Signature": true,
@@ -122,6 +174,15 @@ Example response:
   "ts": 1741590002123
 }
 ```
+
+The example uses this checkout's package version and a sample timestamp. Each
+deployment returns its own source metadata and current Unix milliseconds.
+Confirm 30-day support independently for each successful replica using
+`features.perEnvelopeTtl === true` and `limits.maxMessageTtlSeconds >= 2592000`.
+Either field missing means unconfirmed. A legacy relay accepts the same wire
+request but may prune after 24 hours. A reduced-cap relay rejects requests
+above its advertised limit. Clients count only capable successful replicas
+towards a long-retention claim and keep their normal recovery path.
 
 ### `POST /relay/probe`
 
@@ -175,6 +236,13 @@ Required body fields:
 Signature payload for verification:
 
 `id|from|to|ts|ttl|` + raw decoded `payload` bytes
+
+Example body (replace the timestamp, ciphertext, public key and signature
+together before sending):
+
+```json
+{"id":"m-1","from":"sender","to":"recipient","ts":1741590002123,"ttl":2592000,"payload":"AQI=","sig":"<Ed25519 signature, base64>","signingPub":"<32-byte public key, base64>"}
+```
 
 ### `POST /relay/group/store`
 
@@ -429,6 +497,24 @@ Signature payload for verification:
 - Valid requests are accepted and processed
 
 ## Local run
+
+### Rolling upgrade
+
+1. Publish new immutable server and push component images through the existing
+   release process. Record the running tags, Compose project/volume names and
+   effective TTL settings. Take a consistent backup of each Relay data volume
+   while its writer is stopped and a restorable backup of Push PostgreSQL.
+2. Update one Relay with the protected `update-server.sh` workflow, keeping
+   the same Compose project, volume and `RELAY_DATA_DIR`. Verify health, source,
+   retention restore and capabilities, then exercise signed STORE/FETCH/ACK on
+   synthetic data. Repeat for each replica while the others serve traffic.
+3. Update Push with `update-push.sh`, preserving its environment, Postgres
+   volume and registry. Verify health, signed legacy fanout, versioned alert
+   and data-only delivery to test devices before enabling client hints.
+4. If readiness or restore fails, stop the rollout at that node and preserve
+   its volume. An older Relay may prune long-lived rows on startup. Use a
+   consistent backup in an isolated volume for rollback validation and reconcile
+   post-backup writes before resuming. Never clear the live volume.
 
 ```bash
 npm install

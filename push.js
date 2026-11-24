@@ -3,9 +3,14 @@
 import express from 'express';
 import crypto from 'crypto';
 import { sourceInfo } from './source-info.js';
+import { protocolEvent } from './observability/protocol-events.js';
 import {
+  allowsVoipDelivery,
+  backgroundApnsConfig,
+  isGroupKeyWake,
   isSilentWakeUp,
   isVisibleChatMessagePush,
+  keyHintValidationError,
   requiresAccessPolicy,
   iosMessagePushMode,
 } from './delivery/notification-policy.js';
@@ -235,7 +240,6 @@ function createModerationPolicyNotifier({
       ...(signedStatus ? { signedStatus } : {}),
     };
     const standardTargets = deviceRegistry.getActiveTokensForUsers([peerId]);
-    const voipTargets = deviceRegistry.getActiveVoipTokensForUsers([peerId]);
     let sent = 0;
     let failed = 0;
     for (const target of standardTargets) {
@@ -269,32 +273,10 @@ function createModerationPolicyNotifier({
         );
       }
     }
-    const voipTopic = pushProviders.normalizeApnsVoipTopic(APNS_VOIP_TOPIC);
-    if (voipTopic) {
-      for (const target of voipTargets) {
-        try {
-          await pushProviders.sendApnsVoip({
-            token: target.token,
-            topic: voipTopic,
-            payload: {
-              aps: { 'content-available': 1 },
-              ...payload,
-            },
-          });
-          sent += 1;
-        } catch (error) {
-          failed += 1;
-          console.warn(
-            `[push][moderation] policy voip push failed peerId=${peerId} deviceId=${target.deviceId}:`,
-            error instanceof Error ? error.message : String(error),
-          );
-        }
-      }
-    }
     return {
       sent,
       failed,
-      devices: standardTargets.length + (voipTopic ? voipTargets.length : 0),
+      devices: standardTargets.length,
     };
   };
 }
@@ -532,23 +514,12 @@ function getObjectField(body, key) {
     : null;
 }
 
-function describeFcmTarget(target) {
-  return {
-    userId: target.userId,
-    deviceId: target.deviceId,
-    platform: target.platform || '-',
-    messageProvider: target.messageProvider || 'fcm',
-    tokenTail: target.token.slice(-8),
-  };
-}
-
-function describeVoipTarget(target) {
-  return {
-    userId: target.userId,
-    deviceId: target.deviceId,
-    platform: target.platform || '-',
-    voipTokenTail: target.token.slice(-8),
-  };
+function validateKeyHint(payload, res, operationId) {
+  const reason = keyHintValidationError(payload);
+  if (!reason) return true;
+  protocolEvent('push', 'validation', 'failed', reason, operationId);
+  res.status(400).json({ error: 'invalid_payload' });
+  return false;
 }
 
 function normalizeRecipients(value) {
@@ -817,20 +788,26 @@ app.post('/send', requireAuth, async (req, res) => {
   if (!token) {
     return res.status(400).json({ error: 'invalid token' });
   }
+  const operationId = crypto.randomUUID();
+  if (!validateKeyHint(body.data, res, operationId)) return;
+  const keyWake = isGroupKeyWake(body.data);
   const dedupResult = dedup.tryAcquire(body);
   if (dedupResult.deduped) {
+    if (keyWake) protocolEvent('push', 'dispatch', 'skipped', 'duplicate_wake', operationId);
     observability.recordPushEvent({ payload: body.data, delivery: { standard: true, voip: false }, deduped: true });
     return res.json({ ok: true, provider: 'fcm', deduped: true });
   }
   observability.recordPushEvent({ payload: body.data, delivery: { standard: true, voip: false } });
   try {
+    if (keyWake) protocolEvent('push', 'dispatch', 'started', 'silent_group_key_wake', operationId);
     const result = await measurePushDelivery(
       { payload: body.data, deliveryName: 'standard', provider: 'fcm' },
       () => pushProviders.sendFcm({
         token,
         data: body.data,
-        notification: body.notification,
-        android: body.android,
+        notification: keyWake ? undefined : body.notification,
+        android: keyWake ? { priority: 'HIGH' } : body.android,
+        ...(keyWake ? { apns: backgroundApnsConfig() } : {}),
       }),
     );
     observability.recordPushResult({
@@ -840,8 +817,10 @@ app.post('/send', requireAuth, async (req, res) => {
       sent: 1,
       failed: 0,
     });
+    if (keyWake) protocolEvent('push', 'delivery', 'ok', 'silent_group_key_wake', operationId);
     return res.json({ ok: true, provider: result.provider });
   } catch (error) {
+    if (keyWake) protocolEvent('push', 'delivery', 'failed', 'provider_failure', operationId);
     observability.recordPushResult({
       payload: body.data,
       deliveryName: 'standard',
@@ -891,6 +870,10 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
   const senderUserId = normalizeUserId(req.body?.senderUserId);
   const recipientUserIds = normalizeRecipients(req.body?.recipientUserIds);
   const payload = normalizeJsonValue(req.body?.payload);
+  const operationId = crypto.randomUUID();
+  if (!validateKeyHint(req.body?.payload, res, operationId) || !validateKeyHint(payload, res, operationId)) return;
+  if (payload?.keyVersion !== undefined) payload.keyVersion = Number(payload.keyVersion);
+  const keyWake = isGroupKeyWake(payload);
   const requestedNotification = normalizeNotification(req.body?.notification);
   const visibleChatMessage = isVisibleChatMessagePush({
     payload,
@@ -900,6 +883,10 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
   // service event, including legacy group controls, is forced to data-only.
   const notification = visibleChatMessage ? requestedNotification : null;
   const delivery = normalizeDelivery(req.body?.delivery);
+  if (delivery.voip && !allowsVoipDelivery(payload)) {
+    delivery.voip = false;
+    console.info('[push][event] stage=dispatch result=skipped reason_code=voip_requires_call_invite');
+  }
   if (!senderUserId || recipientUserIds.length === 0 || !payload || typeof payload !== 'object') {
     return res.status(400).json({ error: 'invalid_payload' });
   }
@@ -934,8 +921,8 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
     : { allowed: moderationAllowedRecipients.allowed, dropped: [], decisions: [] };
   if (isAccessFilteredEvent) {
     console.log('[push][access-policy][decisions]', {
-      senderUserId,
-      decisions: accessAllowedRecipients.decisions,
+      allowed: accessAllowedRecipients.allowed.length,
+      dropped: accessAllowedRecipients.dropped.length,
     });
   }
   if (accessAllowedRecipients.allowed.length === 0) {
@@ -965,6 +952,7 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
   });
   const dedupResult = dedup.tryAcquire(dedupBody);
   if (dedupResult.deduped) {
+    if (keyWake) protocolEvent('push', 'dispatch', 'skipped', 'duplicate_wake', operationId);
     observability.recordPushEvent({ payload, delivery, deduped: true });
     return res.json({ ok: true, deduped: true, sent: 0, failed: 0 });
   }
@@ -976,15 +964,11 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
     ? deviceRegistry.getActiveVoipTokensForUsers(accessAllowedRecipients.allowed)
     : [];
   console.log('[push][event][targets]', {
-    senderUserId,
-    recipients: accessAllowedRecipients.allowed,
-    bannedRecipients: moderationAllowedRecipients.banned,
-    droppedRecipients: accessAllowedRecipients.dropped,
     delivery,
-    pushKeys: Object.keys(payload),
-    standardTargets: standardTargets.map(describeFcmTarget),
-    voipTargets: voipTargets.map(describeVoipTarget),
+    standardTargets: standardTargets.length,
+    voipTargets: voipTargets.length,
   });
+  if (keyWake) protocolEvent('push', 'dispatch', 'started', 'silent_group_key_wake', operationId);
   const voipTopic = delivery.voip ? pushProviders.normalizeApnsVoipTopic(APNS_VOIP_TOPIC) : null;
   let standardSent = 0;
   let standardFailed = 0;
@@ -1005,7 +989,7 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
       });
       const useIosAlertWithBackgroundWake =
         iosMessageMode === 'alert_background';
-      const useIosBackgroundOnly = iosMessageMode === 'background';
+      const useIosBackgroundOnly = iosMessageMode === 'background' || (keyWake && isAppleTarget);
       const provider = (target.messageProvider || 'fcm').toLowerCase();
       const effectiveNotification = notification;
       const hasNotificationText = Boolean(effectiveNotification?.title || effectiveNotification?.body);
@@ -1019,7 +1003,7 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
         : { allowed: true, reason: 'not_applicable' };
       if (!targetPolicy.allowed) {
         console.log(
-          `[push] standard send skipped sender=${senderUserId} userId=${target.userId} deviceId=${target.deviceId} platform=${platform} reason=policy_${targetPolicy.reason}`,
+          `[push] standard send skipped reason=policy_${targetPolicy.reason}`,
         );
         continue;
       }
@@ -1042,15 +1026,15 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
         }
         await measurePushDelivery(
           { payload, deliveryName: 'standard', provider },
-          () => useIosBackgroundOnly
+          () => useIosBackgroundOnly || keyWake
             ? pushProviders.sendApnsBackground({
                 token: target.token,
                 topic: apnsTopic,
                 payload: {
+                  ...payload,
                   aps: {
                     'content-available': 1,
                   },
-                  ...payload,
                 },
               })
             : pushProviders.sendApnsAlert({
@@ -1135,17 +1119,7 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
                 }
               : useIosBackgroundOnly
                 ? {
-                    apns: {
-                      headers: {
-                        'apns-push-type': 'background',
-                        'apns-priority': '5',
-                      },
-                      payload: {
-                        aps: {
-                          'content-available': 1,
-                        },
-                      },
-                    },
+                    apns: backgroundApnsConfig(),
                   }
                 : {}),
             data: {
@@ -1163,7 +1137,7 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
         failed: 0,
       });
       console.log(
-        `[push] standard send ok sender=${senderUserId} userId=${target.userId} deviceId=${target.deviceId} provider=${provider}`,
+        `[push] standard send ok provider=${provider}`,
       );
     } catch (error) {
       standardFailed += 1;
@@ -1174,10 +1148,7 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
         sent: 0,
         failed: 1,
       });
-      console.warn(
-        `[push] standard send failed sender=${senderUserId} userId=${target.userId} deviceId=${target.deviceId}:`,
-        error instanceof Error ? error.message : String(error),
-      );
+      console.warn('[push] standard send failed reason_code=provider_failure');
       if (shouldInvalidateMessageToken(error)) {
         const invalidated = await deviceRegistry.unregisterDevice({
           userId: target.userId,
@@ -1185,12 +1156,8 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
           token: target.token,
         });
         console.warn('[push][event][message_invalidate]', {
-          userId: target.userId,
-          deviceId: target.deviceId,
           provider: (target.messageProvider || 'fcm').toLowerCase(),
-          tokenTail: target.token.slice(-8),
           invalidated,
-          reason: error instanceof Error ? error.message : String(error),
         });
       }
     }
@@ -1256,6 +1223,10 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
   }
   const sent = standardSent + voipSent;
   const failed = standardFailed + voipFailed;
+  if (keyWake) {
+    protocolEvent('push', 'delivery', failed ? 'failed' : sent ? 'ok' : 'skipped',
+      failed ? 'provider_failure' : sent ? 'silent_group_key_wake' : 'no_targets', operationId);
+  }
   const result = {
     ok: true,
     provider: delivery.voip ? 'mixed' : 'standard',

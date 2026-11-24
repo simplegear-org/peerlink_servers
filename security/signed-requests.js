@@ -88,9 +88,7 @@ export function createSignedRequestVerifier({
       const tsSec = Math.floor(ts / 1000);
       if (Math.abs(nowSec - tsSec) > skewSeconds) {
         logger.warn('[push][sig] signature_timestamp_skew', {
-          path: req.originalUrl,
-          id,
-          from,
+          path: req.path,
           nowSec,
           tsSec,
           skewSec: nowSec - tsSec,
@@ -116,9 +114,7 @@ export function createSignedRequestVerifier({
       });
       if (!verified) {
         logger.warn('[push][sig] invalid signature', {
-          path: req.originalUrl,
-          id,
-          from,
+          path: req.path,
         });
         return res.status(401).json({ error: 'invalid signature' });
       }

@@ -3,10 +3,12 @@
 import express from 'express';
 import {
   buildAckSignaturePayload, buildBlobSignaturePayload, buildEnvelopeSignaturePayload,
-  buildGroupEnvelopeSignaturePayload, buildGroupMembersSignaturePayload, buildGroupAdminDelegationPayload, buildOwnerGroupMembersV2SignaturePayload, buildDelegatedGroupMembersSignaturePayload, envelopeKey,
+  buildGroupEnvelopeSignaturePayload, buildGroupMembersSignaturePayload, buildGroupAdminDelegationPayload, buildOwnerGroupMembersV2SignaturePayload, buildDelegatedGroupMembersSignaturePayload,
   normalizePeerIdList, parseBase64, uploadKey, verifyEd25519Signature,
 } from './relay-validation.js';
-import { createRelayLifecycle } from './relay-lifecycle.js';
+import { createRelayLifecycle, MAX_MESSAGE_TTL_SECONDS } from './relay-lifecycle.js';
+import { randomUUID } from 'node:crypto';
+import { protocolEvent } from './observability/protocol-events.js';
 import { registerRelayMetaRoutes } from './relay-meta-routes.js';
 import { registerRelayDataRoutes } from './relay-data-routes.js';
 import { sourceInfo } from './source-info.js';
@@ -24,6 +26,10 @@ const sourceMetadata = sourceInfo();
 
 const PORT = process.env.PORT || 4000;
 const TTL_SECONDS = Number.parseInt(process.env.RELAY_TTL_SECONDS || '86400', 10);
+const maxMessageTtlSeconds = Number(process.env.RELAY_MAX_MESSAGE_TTL_SECONDS ?? MAX_MESSAGE_TTL_SECONDS);
+if (!Number.isSafeInteger(maxMessageTtlSeconds) || maxMessageTtlSeconds < 1 || maxMessageTtlSeconds > MAX_MESSAGE_TTL_SECONDS) {
+  throw new Error('invalid RELAY_MAX_MESSAGE_TTL_SECONDS');
+}
 const UPLOAD_TTL_SECONDS = Number.parseInt(process.env.RELAY_UPLOAD_TTL_SECONDS || '21600', 10);
 const ACK_TOMBSTONE_TTL_SECONDS = Number.parseInt(
   process.env.RELAY_ACK_TOMBSTONE_TTL_SECONDS || String(TTL_SECONDS),
@@ -39,29 +45,49 @@ const GROUP_MEMBERSHIP_EXPIRED_TOMBSTONE_TTL_SECONDS = Number.parseInt(
   10,
 );
 const RELAY_DATA_DIR = process.env.RELAY_DATA_DIR || 'data/relay';
+if (!(TTL_SECONDS > 0 && Number.isSafeInteger(TTL_SECONDS * 1000)) ||
+    !(ACK_TOMBSTONE_TTL_SECONDS > 0 && Number.isSafeInteger(ACK_TOMBSTONE_TTL_SECONDS * 1000 + Date.now()))) {
+  throw new Error('invalid relay retention configuration');
+}
 
-const store = new RelayMessageStore(RELAY_DATA_DIR); // recipientId -> [{ envelope, insertedAtMs }]
+const restoreId = randomUUID();
+protocolEvent('relay', 'restore', 'started', 'loading_retention', restoreId);
+function loadRetentionStore(Store) {
+  try {
+    return new Store(RELAY_DATA_DIR);
+  } catch {
+    protocolEvent('relay', 'restore', 'failed', 'retention_snapshot_unreadable', restoreId);
+    throw new Error('retention_snapshot_unreadable');
+  }
+}
+const store = loadRetentionStore(RelayMessageStore);
 const blobs = new RelayBlobStore(RELAY_DATA_DIR); // blobId -> { blob, insertedAtMs }
 const blobUploads = new RelayBlobUploadStore(RELAY_DATA_DIR); // uploadKey -> { meta, chunks: Map<int, Buffer>, insertedAtMs }
 const groupMemberships = new RelayGroupMembershipStore(RELAY_DATA_DIR); // groupId -> { ownerPeerId, memberPeerIds:Set<string>, updatedAtMs, provisional?: boolean }
-const acked = new RelayAckTombstoneStore(RELAY_DATA_DIR); // ${to}|${id} -> ackedAtMs
+const acked = loadRetentionStore(RelayAckTombstoneStore);
 
 const nowMs = () => Date.now();
 const {
-  pruneRecipient, pruneBlobs, pruneUploads, pruneAckTombstones,
+  signedExpiry, storeEnvelope, acknowledge, restoreRetention, pruneRecipient, pruneBlobs,
   pruneGroupMemberships, prunePersistentState,
 } = createRelayLifecycle({
   store, blobs, blobUploads, groupMemberships, acked, nowMs,
-  ttlSeconds: TTL_SECONDS, uploadTtlSeconds: UPLOAD_TTL_SECONDS,
+  ttlSeconds: TTL_SECONDS, maxMessageTtlSeconds, uploadTtlSeconds: UPLOAD_TTL_SECONDS,
   ackTombstoneTtlSeconds: ACK_TOMBSTONE_TTL_SECONDS,
   groupMembershipTtlSeconds: GROUP_MEMBERSHIP_TTL_SECONDS,
   groupMembershipExpiredTombstoneTtlSeconds: GROUP_MEMBERSHIP_EXPIRED_TOMBSTONE_TTL_SECONDS,
 });
 
-registerRelayMetaRoutes(app, { sourceMetadata, nowMs });
+try {
+  restoreRetention(restoreId);
+} catch {
+  protocolEvent('relay', 'restore', 'failed', 'retention_migration_failed', restoreId);
+  throw new Error('retention_migration_failed');
+}
+registerRelayMetaRoutes(app, { sourceMetadata, nowMs, maxMessageTtlSeconds });
 
 
-registerRelayDataRoutes(app, { store, blobs, blobUploads, groupMemberships, acked, nowMs, pruneRecipient, pruneBlobs, pruneAckTombstones, pruneGroupMemberships, envelopeKey, uploadKey, normalizePeerIdList, parseBase64, buildEnvelopeSignaturePayload, buildGroupEnvelopeSignaturePayload, buildGroupMembersSignaturePayload, buildGroupAdminDelegationPayload, buildOwnerGroupMembersV2SignaturePayload, buildDelegatedGroupMembersSignaturePayload, buildBlobSignaturePayload, buildAckSignaturePayload, verifyEd25519Signature, ackTombstoneTtlSeconds: ACK_TOMBSTONE_TTL_SECONDS });
+registerRelayDataRoutes(app, { store, blobs, blobUploads, groupMemberships, nowMs, signedExpiry, storeEnvelope, acknowledge, pruneRecipient, pruneBlobs, pruneGroupMemberships, uploadKey, normalizePeerIdList, parseBase64, buildEnvelopeSignaturePayload, buildGroupEnvelopeSignaturePayload, buildGroupMembersSignaturePayload, buildGroupAdminDelegationPayload, buildOwnerGroupMembersV2SignaturePayload, buildDelegatedGroupMembersSignaturePayload, buildBlobSignaturePayload, buildAckSignaturePayload, verifyEd25519Signature });
 
 app.listen(PORT, () => {
   console.log(`[relay] listening on :${PORT}`);

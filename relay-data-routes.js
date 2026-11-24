@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { requireRequestFields, requireRequestObject } from './relay-request-validation.js';
+import { randomUUID } from 'node:crypto';
+import { protocolEvent } from './observability/protocol-events.js';
 
 export function registerRelayDataRoutes(app, dependencies) {
-  const { store, blobs, blobUploads, groupMemberships, acked, nowMs, pruneRecipient, pruneBlobs, pruneAckTombstones, pruneGroupMemberships, envelopeKey, uploadKey, normalizePeerIdList, parseBase64, buildEnvelopeSignaturePayload, buildGroupEnvelopeSignaturePayload, buildGroupMembersSignaturePayload, buildGroupAdminDelegationPayload, buildOwnerGroupMembersV2SignaturePayload, buildDelegatedGroupMembersSignaturePayload, buildBlobSignaturePayload, buildAckSignaturePayload, verifyEd25519Signature, ackTombstoneTtlSeconds } = dependencies;
+  const { store, blobs, blobUploads, groupMemberships, nowMs, signedExpiry, storeEnvelope, acknowledge, pruneRecipient, pruneBlobs, pruneGroupMemberships, uploadKey, normalizePeerIdList, parseBase64, buildEnvelopeSignaturePayload, buildGroupEnvelopeSignaturePayload, buildGroupMembersSignaturePayload, buildGroupAdminDelegationPayload, buildOwnerGroupMembersV2SignaturePayload, buildDelegatedGroupMembersSignaturePayload, buildBlobSignaturePayload, buildAckSignaturePayload, verifyEd25519Signature } = dependencies;
+  const retentionRoutes = ['/relay/store', '/relay/group/store', '/relay/ack', '/relay/fetch'];
+  app.use(retentionRoutes, (_req, res, next) => {
+    res.locals.retentionOperation = randomUUID();
+    next();
+  });
   app.post('/relay/store', (req, res) => {
     const body = req.body;
     if (!requireRequestObject(body, res)) return;
@@ -15,7 +22,9 @@ export function registerRelayDataRoutes(app, dependencies) {
     if (typeof id !== 'string' || typeof from !== 'string' || typeof to !== 'string') {
       return res.status(400).json({ error: 'invalid id/from/to' });
     }
-    if (!Number.isFinite(ts) || !Number.isFinite(ttl)) {
+    const operationId = res.locals.retentionOperation;
+    const expiresAtMs = signedExpiry(ts, ttl, operationId);
+    if (expiresAtMs === null) {
       return res.status(400).json({ error: 'invalid ts/ttl' });
     }
   
@@ -41,22 +50,8 @@ export function registerRelayDataRoutes(app, dependencies) {
       return res.status(401).json({ error: 'invalid signature' });
     }
   
-    pruneAckTombstones();
-    const key = envelopeKey(to, id);
-    if (acked.has(key)) {
-      return res.json({ ok: true, stored: false, duplicate: true });
-    }
-  
-    pruneRecipient(to);
-  
-    const list = store.get(to) || [];
-    const exists = list.some((item) => item.envelope.id === id);
-    if (!exists) {
-      list.push({ envelope: body, insertedAtMs: nowMs() });
-      store.set(to, list);
-    }
-  
-    res.json({ ok: true, stored: !exists, duplicate: exists });
+    const stored = storeEnvelope(body, expiresAtMs, operationId);
+    res.json({ ok: true, stored, duplicate: !stored });
   });
   
   app.post('/relay/group/store', (req, res) => {
@@ -80,7 +75,9 @@ export function registerRelayDataRoutes(app, dependencies) {
     if (!Array.isArray(recipients)) {
       return res.status(400).json({ error: 'invalid recipients' });
     }
-    if (!Number.isFinite(ts) || !Number.isFinite(ttl)) {
+    const operationId = res.locals.retentionOperation;
+    const expiresAtMs = signedExpiry(ts, ttl, operationId);
+    if (expiresAtMs === null) {
       return res.status(400).json({ error: 'invalid ts/ttl' });
     }
   
@@ -119,7 +116,6 @@ export function registerRelayDataRoutes(app, dependencies) {
       return res.status(401).json({ error: 'invalid signature' });
     }
   
-    pruneAckTombstones();
     pruneGroupMemberships();
     const membership = groupMemberships.get(groupId);
     if (membership?.expiredAtMs) {
@@ -152,21 +148,6 @@ export function registerRelayDataRoutes(app, dependencies) {
     let duplicateCount = 0;
   
     for (const recipient of normalizedRecipients) {
-      const key = envelopeKey(recipient, id);
-      if (acked.has(key)) {
-        duplicateCount += 1;
-        continue;
-      }
-  
-      pruneRecipient(recipient);
-  
-      const list = store.get(recipient) || [];
-      const exists = list.some((item) => item.envelope.id === id);
-      if (exists) {
-        duplicateCount += 1;
-        continue;
-      }
-  
       const fanoutEnvelope = {
         id,
         from,
@@ -180,9 +161,8 @@ export function registerRelayDataRoutes(app, dependencies) {
         signingPub,
       };
   
-      list.push({ envelope: fanoutEnvelope, insertedAtMs: nowMs() });
-      store.set(recipient, list);
-      storedCount += 1;
+      if (storeEnvelope(fanoutEnvelope, expiresAtMs, operationId)) storedCount += 1;
+      else duplicateCount += 1;
     }
   
     return res.json({
@@ -609,7 +589,7 @@ export function registerRelayDataRoutes(app, dependencies) {
       500,
     );
   
-    pruneRecipient(recipient);
+    pruneRecipient(recipient, res.locals.retentionOperation);
   
     const list = store.get(recipient) || [];
     let startIdx = 0;
@@ -641,7 +621,7 @@ export function registerRelayDataRoutes(app, dependencies) {
     if (typeof id !== 'string' || typeof from !== 'string' || typeof to !== 'string') {
       return res.status(400).json({ error: 'invalid id/from/to' });
     }
-    if (!Number.isFinite(ts)) {
+    if (!Number.isSafeInteger(ts)) {
       return res.status(400).json({ error: 'invalid ts' });
     }
   
@@ -660,26 +640,16 @@ export function registerRelayDataRoutes(app, dependencies) {
       return res.status(401).json({ error: 'invalid signature' });
     }
   
-    const key = envelopeKey(to, id);
-    const ackedAtMs = nowMs();
-    acked.set(key, {
-      recipient: to,
-      messageId: id,
-      ackedAtMs,
-      expiresAtMs: ackedAtMs + ackTombstoneTtlSeconds * 1000,
-    });
-  
-    const list = store.get(to);
-    if (list && list.length) {
-      const filtered = list.filter((item) => item.envelope.id !== id);
-      if (filtered.length === 0) {
-        store.delete(to);
-      } else {
-        store.set(to, filtered);
-      }
+    if (!acknowledge(to, id, ts, res.locals.retentionOperation)) {
+      return res.status(503).json({ error: 'ack capacity reached' });
     }
   
     res.json({ ok: true });
+  });
+  app.use(retentionRoutes, (error, _req, res, next) => {
+    if (!res.locals.retentionOperation) return next(error);
+    protocolEvent('relay', 'persistence', 'failed', 'retention_operation_failed', res.locals.retentionOperation);
+    return res.status(500).json({ error: 'relay storage unavailable' });
   });
   
 }
