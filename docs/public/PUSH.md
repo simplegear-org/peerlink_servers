@@ -43,6 +43,12 @@ checks. It pulls versioned `invite`, `push`
 and `server-checker` CI images; it does not build locally or delegate to
 `deploy-push.sh`.
 
+For version reporting, update the Push stack and Grafana provisioning before
+rolling out clients that report releases. Preserve the PostgreSQL volume and
+check Push readiness, snapshot collection and the Application Versions section
+before configuring production targets. Set each target after the corresponding
+store release is available.
+
 ## Endpoints
 
 ### `GET /health`
@@ -111,6 +117,10 @@ Version reporting uses the existing signed field. The server verifies the
 signature before normalizing the stored value. It accepts a numeric
 `major.minor.patch` with an optional numeric `+build` within 64 characters.
 Empty, missing or invalid values leave a previously stored version in place.
+A valid older release replaces the stored value. The retained version describes
+the last valid report for the device identity. A client on 4.0.15 can register
+without a version, and a rollback or reinstall with the same identity can leave
+the previous report in place until the next valid report.
 A registration with both message and VoIP tokens stores them on the same
 device row. With PostgreSQL configured, a successful response confirms the
 registration write. A temporary persistence failure returns HTTP 503.
@@ -611,6 +621,28 @@ Grafana dashboards:
   health, access-policy telemetry and call/VoIP push health.
 - `PeerLink Network` uses PostgreSQL for server totals, health, top server
   activity, per-server details, checker latency and check failures.
+
+Application Versions uses enabled registrations with a message token within
+7 or 30 days on this Push server. The window uses last registration time.
+Clients reuse successful registration for up to 24 hours and refresh on an
+eligible lifecycle trigger. Counts describe Push registrations. Independent
+Push servers can count the same device, and a retained report may outlive
+the installed version.
+
+- **Production release adoption** divides target matches by registrations
+  on platforms with a configured target.
+- **Production share of all registered devices** divides target matches by
+  all selected registrations.
+- **Production target coverage** divides registrations on targeted platforms
+  by all selected registrations.
+- **Version reporting coverage** divides registrations with a retained valid
+  version by all selected registrations.
+
+Unknown enters the corresponding denominators as a separate category from
+Older. A zero denominator yields N/A. Targets start unset in
+`push_version_production_targets` and are managed independently for iOS and
+Android using the published numeric `major.minor.patch+build`. History uses
+the targets recorded at each hourly snapshot and retains 180 days.
 
 Grafana and Prometheus are bound to localhost on the origin host:
 - Grafana: `http://127.0.0.1:3001`

@@ -1110,7 +1110,7 @@
       "id": 25,
       "type": "stat",
       "title": "Registered Push devices",
-      "description": "One Push server. Device activity is the last message-device registration within the selected 7 or 30 days. Unknown versions count in the adoption denominator.",
+      "description": "Enabled Push devices with a message token, registered on this server in the selected 7 or 30 days. Production release adoption uses devices on targeted platforms as its denominator. Production share, target coverage, and version reporting coverage use all selected registered devices. Unknown counts in the applicable denominators. Versions are last valid reports.",
       "datasource": {
         "type": "postgres",
         "uid": "peerlink-observability-db"
@@ -1133,7 +1133,31 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Latest production release adoption"
+              "options": "Production release adoption"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Production share of all registered devices"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Production target coverage"
             },
             "properties": [
               {
@@ -1177,7 +1201,7 @@
             "uid": "peerlink-observability-db"
           },
           "rawQuery": true,
-          "rawSql": "with versions as (\n  select * from peerlink_application_versions(${version_activity_days:sqlstring}::integer, now())\n  where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring}\n)\nselect coalesce(sum(active_devices),0)::bigint as \"Active registered devices\",\n  coalesce(sum(active_devices) filter (where version is not null),0)::bigint as \"Devices with known version\",\n  case when exists (select 1 from push_version_production_targets\n    where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring})\n  then 100.0 * coalesce(sum(active_devices) filter (where category = 'production'),0)\n    / nullif(sum(active_devices),0) end as \"Latest production release adoption\",\n  coalesce(sum(active_devices) filter (where category = 'older'),0)::bigint as \"Devices on older versions\",\n  coalesce(sum(active_devices) filter (where category = 'newer'),0)::bigint as \"Devices on newer/test versions\",\n  coalesce(sum(active_devices) filter (where category = 'unknown'),0)::bigint as \"Unknown version\",\n  100.0 * coalesce(sum(active_devices) filter (where version is not null),0)\n    / nullif(sum(active_devices),0) as \"Version reporting coverage\",\n  coalesce(sum(active_devices) filter (where category = 'unclassified'),0)::bigint as \"Known without comparison\"\nfrom versions",
+          "rawSql": "with versions as (\n  select * from peerlink_application_versions(${version_activity_days:sqlstring}::integer, now())\n  where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring}\n), totals as (\n  select coalesce(sum(active_devices),0)::bigint as active,\n    coalesce(sum(active_devices) filter (where version is not null),0)::bigint as known,\n    coalesce(sum(active_devices) filter (where target is not null),0)::bigint as targeted,\n    coalesce(sum(active_devices) filter (where category = 'production'),0)::bigint as production,\n    coalesce(sum(active_devices) filter (where category = 'older'),0)::bigint as older,\n    coalesce(sum(active_devices) filter (where category = 'newer'),0)::bigint as newer,\n    coalesce(sum(active_devices) filter (where category = 'unknown'),0)::bigint as unknown,\n    coalesce(sum(active_devices) filter (where category = 'unclassified'),0)::bigint as unclassified\n  from versions\n)\nselect active as \"Active registered devices\", known as \"Devices with known version\",\n  100.0 * production / nullif(targeted,0) as \"Production release adoption\",\n  100.0 * production / nullif(active,0) as \"Production share of all registered devices\",\n  100.0 * targeted / nullif(active,0) as \"Production target coverage\",\n  100.0 * known / nullif(active,0) as \"Version reporting coverage\",\n  older as \"Devices on older versions\", newer as \"Devices on newer/test versions\",\n  unknown as \"Unknown version\", unclassified as \"Known without comparison\"\nfrom totals",
           "format": "table"
         }
       ]
@@ -1185,8 +1209,8 @@
     {
       "id": 26,
       "type": "piechart",
-      "title": "Distribution by release and build",
-      "description": "The largest release groups and Unknown. Remaining active devices are grouped into Other versions.",
+      "title": "Last reported release and build",
+      "description": "Largest groups of registered Push devices by last valid release and build within the selected registration window. Smaller groups are combined as Other versions. Unknown means no valid retained report.",
       "datasource": {
         "type": "postgres",
         "uid": "peerlink-observability-db"
@@ -1241,7 +1265,8 @@
     {
       "id": 27,
       "type": "barchart",
-      "title": "Release status by platform",
+      "title": "Registered devices by platform and release status",
+      "description": "Push devices registered within the selected window, grouped by the last valid report relative to the configured target for that platform. Unknown is counted separately from Older.",
       "datasource": {
         "type": "postgres",
         "uid": "peerlink-observability-db"
@@ -1292,8 +1317,8 @@
     {
       "id": 28,
       "type": "table",
-      "title": "Active versions",
-      "description": "Most active platform/release groups, up to 500. Unique users are counted within each row. Last seen is the latest registration in that group.",
+      "title": "Registered devices by last reported release",
+      "description": "Up to 500 platform and release groups in the selected Push registration window. Users are distinct within each row. Last registration is the latest registration timestamp in that group.",
       "datasource": {
         "type": "postgres",
         "uid": "peerlink-observability-db"
@@ -1316,7 +1341,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Percentage of active devices"
+              "options": "Share of selected registrations"
             },
             "properties": [
               {
@@ -1328,7 +1353,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Last seen"
+              "options": "Last registration"
             },
             "properties": [
               {
@@ -1351,7 +1376,7 @@
             "uid": "peerlink-observability-db"
           },
           "rawQuery": true,
-          "rawSql": "with versions as (\n  select * from peerlink_application_versions(${version_activity_days:sqlstring}::integer, now())\n  where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring}\n)\nselect platform as \"Platform\", coalesce(version,'Unknown') as \"Version\", build as \"Build\",\n  active_devices as \"Active devices\", registered_users as \"Unique registered users\",\n  100.0 * active_devices / nullif(sum(active_devices) over (),0) as \"Percentage of active devices\",\n  last_seen as \"Last seen\"\nfrom versions order by active_devices desc, platform, version, build limit 500",
+          "rawSql": "with versions as (\n  select * from peerlink_application_versions(${version_activity_days:sqlstring}::integer, now())\n  where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring}\n)\nselect platform as \"Platform\", coalesce(version,'Unknown') as \"Version\", build as \"Build\",\n  active_devices as \"Active registered devices\", registered_users as \"Unique registered users\",\n  100.0 * active_devices / nullif(sum(active_devices) over (),0) as \"Share of selected registrations\",\n  last_seen as \"Last registration\"\nfrom versions order by active_devices desc, platform, version, build limit 500",
           "format": "table"
         }
       ]
@@ -1360,7 +1385,7 @@
       "id": 33,
       "type": "table",
       "title": "Production targets",
-      "description": "Explicitly managed iOS and Android targets. An empty table means the selected platform has no configured production release.",
+      "description": "Explicit iOS and Android production release and build for this Push server. An empty table means the selected scope has no configured production target.",
       "datasource": {
         "type": "postgres",
         "uid": "peerlink-observability-db"
@@ -1400,8 +1425,8 @@
     {
       "id": 29,
       "type": "timeseries",
-      "title": "Release adoption history",
-      "description": "Hourly observations retain the targets in effect at capture time. Coverage is the share of all active registrations with a known version.",
+      "title": "Release adoption and coverage over time",
+      "description": "Hourly Push registration cohorts use the targets saved at capture. Adoption uses registered devices on targeted platforms. Production share, target coverage, and version reporting coverage use all registered devices within the selected window and platform.",
       "datasource": {
         "type": "postgres",
         "uid": "peerlink-observability-db"
@@ -1440,7 +1465,7 @@
             "uid": "peerlink-observability-db"
           },
           "rawQuery": true,
-          "rawSql": "with points as (\n  select s.measured_at as time, p.*\n  from push_version_snapshots s\n  cross join lateral jsonb_to_recordset(s.platform_summary)\n    as p(platform text, target text, active bigint, known bigint, production bigint, unknown bigint)\n  where s.activity_days = ${version_activity_days:sqlstring}::integer and $__timeFilter(s.measured_at)\n    and (${version_platform:sqlstring} = 'all' or p.platform = ${version_platform:sqlstring})\n)\nselect time,\n  case when bool_or(target is not null) then\n    100.0 * sum(production) / nullif(sum(active),0) end as \"Production adoption\",\n  100.0 * sum(known) / nullif(sum(active),0) as \"Reporting coverage\"\nfrom points group by time order by time",
+          "rawSql": "with points as (\n  select s.measured_at as time, p.*\n  from push_version_snapshots s\n  left join lateral jsonb_to_recordset(s.platform_summary)\n    as p(platform text, target text, active bigint, known bigint, production bigint, unknown bigint)\n    on (${version_platform:sqlstring} = 'all' or p.platform = ${version_platform:sqlstring})\n  where s.activity_days = ${version_activity_days:sqlstring}::integer and $__timeFilter(s.measured_at)\n)\nselect time,\n  100.0 * sum(production) / nullif(sum(active) filter (where target is not null),0) as \"Production release adoption\",\n  100.0 * sum(production) / nullif(sum(active),0) as \"Production share of all registered devices\",\n  100.0 * coalesce(sum(active) filter (where target is not null),0) / nullif(sum(active),0) as \"Production target coverage\",\n  100.0 * sum(known) / nullif(sum(active),0) as \"Version reporting coverage\"\nfrom points group by time order by time",
           "format": "time_series"
         }
       ]
@@ -1449,7 +1474,7 @@
       "id": 31,
       "type": "timeseries",
       "title": "Adoption by platform over time",
-      "description": "The target build is shown in each series label. A target change starts a new series.",
+      "description": "Percentage of registered Push devices matching the platform target within each sampled registration window. Unknown counts in the denominator. The saved target build appears in each series label.",
       "datasource": {
         "type": "postgres",
         "uid": "peerlink-observability-db"
@@ -1496,8 +1521,8 @@
     {
       "id": 30,
       "type": "timeseries",
-      "title": "Version distribution over time",
-      "description": "Up to 12 prominent releases in the selected range plus Unknown and Other versions. Sparse versions are grouped at capture time as well.",
+      "title": "Last reported release distribution over time",
+      "description": "Hourly Push registration cohorts show up to 12 prominent releases, plus Unknown and Other versions. Counts use the last valid release report at capture.",
       "datasource": {
         "type": "postgres",
         "uid": "peerlink-observability-db"
@@ -1544,7 +1569,8 @@
     {
       "id": 32,
       "type": "timeseries",
-      "title": "Active and unknown devices by platform over time",
+      "title": "Registered devices and Unknown by platform over time",
+      "description": "Hourly counts for the selected Push registration window. Unknown includes registered devices with no valid retained release report.",
       "datasource": {
         "type": "postgres",
         "uid": "peerlink-observability-db"

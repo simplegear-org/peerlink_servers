@@ -62,6 +62,8 @@ returns table (
 $$;
 `;
 
+// Each platform's immutable target and active total supply the historical
+// adoption denominator, including Unknown registrations on targeted platforms.
 const INSERT_SNAPSHOTS = `
 with observations as materialized (
   select w.days, d.*
