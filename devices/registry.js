@@ -85,56 +85,37 @@ export function createDeviceRegistry({ maxDevicesPerUser, observability = null }
     }
   }
 
-  async function registerDevice({ userId, deviceId, token, platform, appVersion, messageProvider = 'fcm' }) {
+  async function registerDevice({ userId, deviceId, token, voipToken, platform, appVersion, messageProvider = 'fcm' }) {
+    if (observability?.databaseUrl && !observability.dbReady) {
+      throw new Error('registration storage unavailable');
+    }
     const normalizedProvider = normalizeMessageProviderForToken({
       platform,
       provider: messageProvider,
       token,
     });
+    const storedVersion = observability?.dbReady
+      ? await observability.upsertPushDevice({
+          userId, deviceId, messageToken: token, messageProvider: normalizedProvider,
+          voipToken, platform, appVersion, maxDevicesPerUser,
+        })
+      : null;
     const device = registerDeviceGeneric({
       userId,
       deviceId,
       token,
       platform,
-      appVersion,
+      appVersion: storedVersion || appVersion,
       messageProvider: normalizedProvider,
       ensureDevices: ensureUserDevices,
       devicesByUserMap: devicesByUser,
       tokenToOwnerMap: tokenToOwner,
     });
-    if (observability?.dbReady) {
-      await observability.upsertPushDevice({
-        userId,
-        deviceId,
-        messageToken: token,
-        messageProvider: normalizedProvider,
-        platform,
-        appVersion,
-        maxDevicesPerUser,
-      });
-    }
-    return device;
-  }
-
-  async function registerVoipDevice({ userId, deviceId, token, platform, appVersion }) {
-    const device = registerDeviceGeneric({
-      userId,
-      deviceId,
-      token,
-      platform,
-      appVersion,
-      ensureDevices: ensureVoipUserDevices,
-      devicesByUserMap: voipDevicesByUser,
-      tokenToOwnerMap: voipTokenToOwner,
-    });
-    if (observability?.dbReady) {
-      await observability.upsertPushDevice({
-        userId,
-        deviceId,
-        voipToken: token,
-        platform,
-        appVersion,
-        maxDevicesPerUser,
+    if (voipToken) {
+      registerDeviceGeneric({
+        userId, deviceId, token: voipToken, platform, appVersion: device.appVersion,
+        messageProvider: 'apns', ensureDevices: ensureVoipUserDevices,
+        devicesByUserMap: voipDevicesByUser, tokenToOwnerMap: voipTokenToOwner,
       });
     }
     return device;
@@ -185,7 +166,7 @@ export function createDeviceRegistry({ maxDevicesPerUser, observability = null }
       deviceId,
       token,
       platform,
-      appVersion,
+      appVersion: appVersion || existing?.appVersion || '',
       messageProvider: messageProvider || 'fcm',
       enabled: true,
       lastSeenAt: now,
@@ -306,7 +287,6 @@ export function createDeviceRegistry({ maxDevicesPerUser, observability = null }
     loadFromStorage,
     listDevicesForUser,
     registerDevice,
-    registerVoipDevice,
     stats,
     unregisterDevice,
     unregisterVoipDevice,

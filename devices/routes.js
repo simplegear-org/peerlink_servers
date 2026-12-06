@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { randomUUID } from 'node:crypto';
+import { normalizeApplicationVersion } from './application-version.js';
+import { protocolEvent } from '../observability/protocol-events.js';
 
 export function registerDeviceRoutes({
   app,
@@ -29,7 +32,7 @@ export function registerDeviceRoutes({
     const requestedMessageProvider = normalizeStringValue(req.body?.messageProvider, 16)?.toLowerCase() || 'fcm';
     const voipToken = normalizeVoipTokenInput(req.body?.voipToken);
     const platform = normalizePlatform(req.body?.platform);
-    const appVersion = normalizeStringValue(req.body?.appVersion, 64) || '';
+    const appVersion = normalizeApplicationVersion(req.body?.appVersion);
     if (!userId || !deviceId || !messageToken || !platform) {
       return res.status(400).json({ error: 'invalid_payload' });
     }
@@ -47,34 +50,27 @@ export function registerDeviceRoutes({
     if (await observability.isPeerBanned(userId)) {
       return res.status(403).json({ error: 'peer_banned' });
     }
-    console.log('[push][register]', {
-      userId,
-      deviceId,
-      platform,
-      messageProvider: requestedMessageProvider,
-      appVersion,
-      tokenTail: messageToken.slice(-8),
-      voipTokenTail: voipToken ? voipToken.slice(-8) : null,
-      hasVoipToken: Boolean(voipToken),
-      identityBinding: binding.legacy ? 'legacy' : 'verified',
-    });
-    const device = await deviceRegistry.registerDevice({
-      userId,
-      deviceId,
-      token: messageToken,
-      platform,
-      appVersion,
-      messageProvider: requestedMessageProvider,
-    });
-    if (voipToken) {
-      await deviceRegistry.registerVoipDevice({
+    const operationId = randomUUID();
+    const event = (result, reasonCode) => protocolEvent(
+      'push', 'persist', result, reasonCode, operationId, 'PUSH_DEVICE_REGISTRATION',
+    );
+    event('start', 'none');
+    let device;
+    try {
+      device = await deviceRegistry.registerDevice({
         userId,
         deviceId,
-        token: voipToken,
+        token: messageToken,
+        voipToken,
         platform,
         appVersion,
+        messageProvider: requestedMessageProvider,
       });
+    } catch {
+      event('failed', 'registration_storage_write_failed');
+      return res.status(503).json({ error: 'registration_unavailable' });
     }
+    event('success', appVersion ? 'none' : 'version_unreported');
     observability.recordDeviceRegister({ platform, messageProvider: device.messageProvider });
     return res.json({
       ok: true,

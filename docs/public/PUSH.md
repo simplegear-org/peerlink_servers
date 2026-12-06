@@ -93,7 +93,7 @@ Request body:
 - `messageProvider` (optional; `fcm` or `apns`, default `fcm`)
 - `voipToken` (optional; iOS/macOS PushKit token for CallKit)
 - `platform` (required, example: `android`, `ios`)
-- `appVersion` (optional)
+- `appVersion` (optional; installed release such as `4.1.0+2026120601`)
 - `identitySchemaVersion` (optional; `2` for verified identity binding)
 - `identityNonce` (optional; public nonce used to derive the v2 peer id)
 - `identityProofSig` (optional; signature of the identity binding payload)
@@ -106,6 +106,14 @@ For clients that include identity binding fields, the signature payload is:
 
 Identity proof payload:
 `peerlink_identity_binding_v2|peerId|signingPub|identityNonce`
+
+Version reporting uses the existing signed field. The server verifies the
+signature before normalizing the stored value. It accepts a numeric
+`major.minor.patch` with an optional numeric `+build` within 64 characters.
+Empty, missing or invalid values leave a previously stored version in place.
+A registration with both message and VoIP tokens stores them on the same
+device row. With PostgreSQL configured, a successful response confirms the
+registration write. A temporary persistence failure returns HTTP 503.
 
 ### `POST /devices/self-check`
 

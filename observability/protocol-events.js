@@ -3,10 +3,12 @@
 import { randomUUID } from 'node:crypto';
 
 // Callers supply protocol constants only. Never attach request fields or errors.
-export function protocolEvent(component, stage, result, reason_code, operation_id = randomUUID()) {
+export function protocolEvent(
+  component, stage, result, reason_code, operation_id = randomUUID(),
+  event_code = component === 'relay' ? 'relay_retention' : 'push_key_hint',
+) {
   console.info(JSON.stringify({
-    event_code: component === 'relay' ? 'relay_retention' : 'push_key_hint',
-    component, stage, result, reason_code, operation_id,
+    event_code, component, stage, result, reason_code, operation_id,
     level: result === 'failed' ? 'warn' : 'info',
   }));
 }

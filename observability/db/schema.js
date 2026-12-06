@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { APPLICATION_VERSION_SCHEMA_SQL } from './application-versions.js';
 
 export const SCHEMA_SQL = `
 create table if not exists observed_servers (
@@ -233,4 +234,5 @@ create unique index if not exists push_devices_voip_token_idx on push_devices(vo
 create index if not exists push_user_policy_last_sync_idx on push_user_policy(last_policy_sync_at desc);
 create index if not exists push_user_contacts_contact_idx on push_user_contacts(contact_peer_id);
 create index if not exists push_user_blocked_blocked_idx on push_user_blocked(blocked_peer_id);
+${APPLICATION_VERSION_SCHEMA_SQL}
 `;

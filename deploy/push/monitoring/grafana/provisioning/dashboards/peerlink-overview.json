@@ -1092,6 +1092,501 @@
           "format": "table"
         }
       ]
+    },
+    {
+      "id": 24,
+      "type": "row",
+      "title": "Application Versions",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 25,
+      "type": "stat",
+      "title": "Registered Push devices",
+      "description": "One Push server. Device activity is the last message-device registration within the selected 7 or 30 days. Unknown versions count in the adoption denominator.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "peerlink-observability-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 41,
+        "w": 24,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Latest production release adoption"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Version reporting coverage"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "last"
+          ],
+          "fields": ""
+        },
+        "orientation": "auto",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "peerlink-observability-db"
+          },
+          "rawQuery": true,
+          "rawSql": "with versions as (\n  select * from peerlink_application_versions(${version_activity_days:sqlstring}::integer, now())\n  where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring}\n)\nselect coalesce(sum(active_devices),0)::bigint as \"Active registered devices\",\n  coalesce(sum(active_devices) filter (where version is not null),0)::bigint as \"Devices with known version\",\n  case when exists (select 1 from push_version_production_targets\n    where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring})\n  then 100.0 * coalesce(sum(active_devices) filter (where category = 'production'),0)\n    / nullif(sum(active_devices),0) end as \"Latest production release adoption\",\n  coalesce(sum(active_devices) filter (where category = 'older'),0)::bigint as \"Devices on older versions\",\n  coalesce(sum(active_devices) filter (where category = 'newer'),0)::bigint as \"Devices on newer/test versions\",\n  coalesce(sum(active_devices) filter (where category = 'unknown'),0)::bigint as \"Unknown version\",\n  100.0 * coalesce(sum(active_devices) filter (where version is not null),0)\n    / nullif(sum(active_devices),0) as \"Version reporting coverage\",\n  coalesce(sum(active_devices) filter (where category = 'unclassified'),0)::bigint as \"Known without comparison\"\nfrom versions",
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "piechart",
+      "title": "Distribution by release and build",
+      "description": "The largest release groups and Unknown. Remaining active devices are grouped into Other versions.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "peerlink-observability-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 9,
+        "h": 10
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "pieType": "donut",
+        "reduceOptions": {
+          "values": true,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "right",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "peerlink-observability-db"
+          },
+          "rawQuery": true,
+          "rawSql": "with versions as (\n  select * from peerlink_application_versions(${version_activity_days:sqlstring}::integer, now())\n  where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring}\n), counts as (\n  select coalesce(concat_ws('+', version, build), '') as release, sum(active_devices) as devices\n  from versions group by 1\n), ranked as (\n  select *, row_number() over (order by (release = '') desc, devices desc, release) as rank from counts\n)\nselect case when rank > 12 then 'Other versions' when release = '' then 'Unknown' else release end as \"Release\",\n  sum(devices)::bigint as \"Active devices\"\nfrom ranked group by 1 order by 2 desc, 1",
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "barchart",
+      "title": "Release status by platform",
+      "datasource": {
+        "type": "postgres",
+        "uid": "peerlink-observability-db"
+      },
+      "gridPos": {
+        "x": 9,
+        "y": 48,
+        "w": 15,
+        "h": 10
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        },
+        "xField": "Platform",
+        "orientation": "vertical",
+        "stacking": "normal",
+        "showValue": "never"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "peerlink-observability-db"
+          },
+          "rawQuery": true,
+          "rawSql": "with versions as (\n  select * from peerlink_application_versions(${version_activity_days:sqlstring}::integer, now())\n  where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring}\n)\nselect platform as \"Platform\",\n  coalesce(sum(active_devices) filter (where category = 'production'),0)::bigint as \"Production\",\n  coalesce(sum(active_devices) filter (where category = 'older'),0)::bigint as \"Older\",\n  coalesce(sum(active_devices) filter (where category = 'newer'),0)::bigint as \"Newer/test\",\n  coalesce(sum(active_devices) filter (where category = 'unknown'),0)::bigint as \"Unknown\",\n  coalesce(sum(active_devices) filter (where category = 'unclassified'),0)::bigint as \"Known without comparison\"\nfrom versions group by platform order by platform",
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "table",
+      "title": "Active versions",
+      "description": "Most active platform/release groups, up to 500. Unique users are counted within each row. Last seen is the latest registration in that group.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "peerlink-observability-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 58,
+        "w": 18,
+        "h": 11
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Percentage of active devices"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Last seen"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsIso"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "peerlink-observability-db"
+          },
+          "rawQuery": true,
+          "rawSql": "with versions as (\n  select * from peerlink_application_versions(${version_activity_days:sqlstring}::integer, now())\n  where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring}\n)\nselect platform as \"Platform\", coalesce(version,'Unknown') as \"Version\", build as \"Build\",\n  active_devices as \"Active devices\", registered_users as \"Unique registered users\",\n  100.0 * active_devices / nullif(sum(active_devices) over (),0) as \"Percentage of active devices\",\n  last_seen as \"Last seen\"\nfrom versions order by active_devices desc, platform, version, build limit 500",
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 33,
+      "type": "table",
+      "title": "Production targets",
+      "description": "Explicitly managed iOS and Android targets. An empty table means the selected platform has no configured production release.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "peerlink-observability-db"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 58,
+        "w": 6,
+        "h": 11
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "peerlink-observability-db"
+          },
+          "rawQuery": true,
+          "rawSql": "select platform as \"Platform\", release as \"Production release\"\nfrom push_version_production_targets where ${version_platform:sqlstring} = 'all' or platform = ${version_platform:sqlstring}\norder by platform",
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "Release adoption history",
+      "description": "Hourly observations retain the targets in effect at capture time. Coverage is the share of all active registrations with a known version.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "peerlink-observability-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 69,
+        "w": 12,
+        "h": 10
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "peerlink-observability-db"
+          },
+          "rawQuery": true,
+          "rawSql": "with points as (\n  select s.measured_at as time, p.*\n  from push_version_snapshots s\n  cross join lateral jsonb_to_recordset(s.platform_summary)\n    as p(platform text, target text, active bigint, known bigint, production bigint, unknown bigint)\n  where s.activity_days = ${version_activity_days:sqlstring}::integer and $__timeFilter(s.measured_at)\n    and (${version_platform:sqlstring} = 'all' or p.platform = ${version_platform:sqlstring})\n)\nselect time,\n  case when bool_or(target is not null) then\n    100.0 * sum(production) / nullif(sum(active),0) end as \"Production adoption\",\n  100.0 * sum(known) / nullif(sum(active),0) as \"Reporting coverage\"\nfrom points group by time order by time",
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "Adoption by platform over time",
+      "description": "The target build is shown in each series label. A target change starts a new series.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "peerlink-observability-db"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 69,
+        "w": 12,
+        "h": 10
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "peerlink-observability-db"
+          },
+          "rawQuery": true,
+          "rawSql": "with points as (\n  select s.measured_at as time, p.*\n  from push_version_snapshots s\n  cross join lateral jsonb_to_recordset(s.platform_summary)\n    as p(platform text, target text, active bigint, known bigint, production bigint, unknown bigint)\n  where s.activity_days = ${version_activity_days:sqlstring}::integer and $__timeFilter(s.measured_at)\n    and (${version_platform:sqlstring} = 'all' or p.platform = ${version_platform:sqlstring})\n)\nselect time, platform || ' · ' || target as metric,\n  100.0 * production / nullif(active,0) as value\nfrom points where target is not null order by time, metric",
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "timeseries",
+      "title": "Version distribution over time",
+      "description": "Up to 12 prominent releases in the selected range plus Unknown and Other versions. Sparse versions are grouped at capture time as well.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "peerlink-observability-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 79,
+        "w": 14,
+        "h": 10
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "peerlink-observability-db"
+          },
+          "rawQuery": true,
+          "rawSql": "with points as materialized (\n  select s.measured_at as time, concat_ws('+', p.version, p.build) as release, p.active\n  from push_version_snapshots s\n  cross join lateral jsonb_to_recordset(s.version_distribution)\n    as p(platform text, version text, build text, active bigint)\n  where s.activity_days = ${version_activity_days:sqlstring}::integer and $__timeFilter(s.measured_at)\n    and (${version_platform:sqlstring} = 'all' or p.platform = ${version_platform:sqlstring})\n), top_releases as (\n  select release from points where release not in ('Unknown','Other versions')\n  group by release order by sum(active) desc, release limit 12\n)\nselect time,\n  case when release in ('Unknown','Other versions') or release in (select release from top_releases)\n    then release else 'Other versions' end as metric,\n  sum(active)::bigint as value\nfrom points group by 1,2 order by 1,2",
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "type": "timeseries",
+      "title": "Active and unknown devices by platform over time",
+      "datasource": {
+        "type": "postgres",
+        "uid": "peerlink-observability-db"
+      },
+      "gridPos": {
+        "x": 14,
+        "y": 79,
+        "w": 10,
+        "h": 10
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "peerlink-observability-db"
+          },
+          "rawQuery": true,
+          "rawSql": "with points as (\n  select s.measured_at as time, p.*\n  from push_version_snapshots s\n  cross join lateral jsonb_to_recordset(s.platform_summary)\n    as p(platform text, target text, active bigint, known bigint, production bigint, unknown bigint)\n  where s.activity_days = ${version_activity_days:sqlstring}::integer and $__timeFilter(s.measured_at)\n    and (${version_platform:sqlstring} = 'all' or p.platform = ${version_platform:sqlstring})\n)\nselect time, metric, value from (\n  select time, platform || ' · active' as metric, active as value from points\n  union all\n  select time, platform || ' · unknown', unknown from points\n) counts order by time, metric",
+          "format": "time_series"
+        }
+      ]
     }
   ],
   "refresh": "1m",
@@ -1101,7 +1596,92 @@
     "peerlink"
   ],
   "templating": {
-    "list": []
+    "list": [
+      {
+        "name": "version_activity_days",
+        "label": "Version activity (days)",
+        "type": "custom",
+        "query": "7,30",
+        "current": {
+          "selected": true,
+          "text": "30",
+          "value": "30"
+        },
+        "options": [
+          {
+            "selected": false,
+            "text": "7",
+            "value": "7"
+          },
+          {
+            "selected": true,
+            "text": "30",
+            "value": "30"
+          }
+        ],
+        "multi": false,
+        "includeAll": false,
+        "skipUrlSync": false,
+        "hide": 0
+      },
+      {
+        "name": "version_platform",
+        "label": "Version platform",
+        "type": "custom",
+        "query": "all,ios,android,macos,linux,windows,web,other",
+        "current": {
+          "selected": true,
+          "text": "all",
+          "value": "all"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "all",
+            "value": "all"
+          },
+          {
+            "selected": false,
+            "text": "ios",
+            "value": "ios"
+          },
+          {
+            "selected": false,
+            "text": "android",
+            "value": "android"
+          },
+          {
+            "selected": false,
+            "text": "macos",
+            "value": "macos"
+          },
+          {
+            "selected": false,
+            "text": "linux",
+            "value": "linux"
+          },
+          {
+            "selected": false,
+            "text": "windows",
+            "value": "windows"
+          },
+          {
+            "selected": false,
+            "text": "web",
+            "value": "web"
+          },
+          {
+            "selected": false,
+            "text": "other",
+            "value": "other"
+          }
+        ],
+        "multi": false,
+        "includeAll": false,
+        "skipUrlSync": false,
+        "hide": 0
+      }
+    ]
   },
   "time": {
     "from": "now-30d",

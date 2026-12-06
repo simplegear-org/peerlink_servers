@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { SCHEMA_SQL } from './observability/db/schema.js';
+import { normalizeApplicationVersion } from './devices/application-version.js';
 import { compareReportQueue, decisionError, policyActions, reportDecisionAudit, resolutionStatistics, validateDecision } from './moderation/workflow.js';
 import { buildPushMetrics, CounterMap, HistogramMap } from './observability/metrics.js';
 import {
@@ -110,7 +111,7 @@ export class PushObservability {
       messageProvider: row.message_provider || 'fcm',
       voipToken: row.voip_token,
       platform: row.platform || '',
-      appVersion: row.app_version || '',
+      appVersion: normalizeApplicationVersion(row.app_version),
       enabled: row.enabled,
       createdAtMs: row.created_at ? new Date(row.created_at).getTime() : null,
       updatedAtMs: row.updated_at ? new Date(row.updated_at).getTime() : null,
@@ -148,21 +149,24 @@ export class PushObservability {
           [voipToken, userId, deviceId],
         );
       }
-      await client.query(
+      const registration = await client.query(
         `insert into push_devices
           (user_id, device_id, message_token, message_provider, voip_token, platform,
            app_version, enabled, created_at, updated_at, last_seen_at)
          values ($1, $2, $3, coalesce($4, 'fcm'), $5, $6, $7, true, now(), now(), now())
          on conflict (user_id, device_id) do update set
            message_token = coalesce(excluded.message_token, push_devices.message_token),
-           message_provider = coalesce(excluded.message_provider, push_devices.message_provider),
+           message_provider = case when excluded.message_token is not null
+             then excluded.message_provider else push_devices.message_provider end,
            voip_token = coalesce(excluded.voip_token, push_devices.voip_token),
            platform = excluded.platform,
-           app_version = excluded.app_version,
+           app_version = coalesce(nullif(excluded.app_version, ''), push_devices.app_version),
            enabled = true,
            updated_at = now(),
-           last_seen_at = now()`,
-        [userId, deviceId, messageToken, messageProvider, voipToken, platform, appVersion],
+           last_seen_at = case when excluded.message_token is not null
+             then excluded.last_seen_at else push_devices.last_seen_at end
+         returning app_version`,
+        [userId, deviceId, messageToken, messageProvider, voipToken, platform, normalizeApplicationVersion(appVersion)],
       );
       const limit = Math.max(1, Number.parseInt(String(maxDevicesPerUser || 20), 10));
       await client.query(
@@ -179,6 +183,7 @@ export class PushObservability {
         [userId, limit],
       );
       await client.query('commit');
+      return normalizeApplicationVersion(registration.rows[0].app_version);
     } catch (error) {
       await client.query('rollback');
       throw error;

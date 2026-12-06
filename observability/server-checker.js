@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { applicationVersionCollector } from './db/application-versions.js';
 
 export async function runObservedServerChecker({
   env = process.env,
@@ -13,8 +14,10 @@ export async function runObservedServerChecker({
   await pool.query(schemaSql);
   const intervalMs = Number.parseInt(env.PEERLINK_SERVER_CHECK_INTERVAL_MS || '', 10) || defaultCheckIntervalMs;
   const timeoutMs = Number.parseInt(env.PEERLINK_SERVER_CHECK_TIMEOUT_MS || '', 10) || defaultCheckTimeoutMs;
+  const collectVersions = applicationVersionCollector(pool);
 
   async function tick() {
+    await collectVersions();
     const result = await pool.query(
       `select id, normalized_url, scheme, host, port
        from observed_servers
