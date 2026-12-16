@@ -2,9 +2,9 @@
 
 Project: PeerLink Servers
 
-Version: 1.7.21-2026120701
+Version: 1.7.22-2026121601
 
-Source tag: source-v1.7.21-2026120701
+Source tag: source-v1.7.22-2026121601
 
 License: AGPL-3.0-only
 

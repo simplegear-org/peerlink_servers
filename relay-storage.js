@@ -151,24 +151,6 @@ export class RelayBlobStore extends PersistentRelayMap {
   }
 }
 
-export class RelayGroupMembershipStore extends PersistentRelayMap {
-  constructor(dataDir) {
-    super(path.join(dataDir, 'group-memberships.json'), {
-      encodeValue: (value) => (
-        Number.isFinite(value.expiredAtMs)
-          ? { expiredAtMs: value.expiredAtMs }
-          : { ...value, memberPeerIds: [...value.memberPeerIds] }
-      ),
-      decodeValue: (value) => {
-        if (!value || typeof value !== 'object') return null;
-        if (Number.isFinite(value.expiredAtMs)) return { expiredAtMs: value.expiredAtMs };
-        if (!Array.isArray(value.memberPeerIds)) return null;
-        return { ...value, memberPeerIds: new Set(value.memberPeerIds) };
-      },
-    });
-  }
-}
-
 export class RelayAckTombstoneStore extends PersistentRelayMap {
   constructor(dataDir) {
     super(path.join(dataDir, 'ack-tombstones.json'), {

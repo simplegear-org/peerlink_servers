@@ -12,11 +12,12 @@ import { protocolEvent } from './observability/protocol-events.js';
 import { registerRelayMetaRoutes } from './relay-meta-routes.js';
 import { registerRelayDataRoutes } from './relay-data-routes.js';
 import { sourceInfo } from './source-info.js';
+import { RelayGroupMembershipStore, RelayRollbackMembershipStore, ROSTER_SWEEP_LIMIT } from './relay-roster-storage.js';
+import { RosterStorageError } from './relay-roster-snapshot.js';
 import {
   RelayAckTombstoneStore,
   RelayBlobStore,
   RelayBlobUploadStore,
-  RelayGroupMembershipStore,
   RelayMessageStore,
 } from './relay-storage.js';
 
@@ -46,7 +47,8 @@ const GROUP_MEMBERSHIP_EXPIRED_TOMBSTONE_TTL_SECONDS = Number.parseInt(
 );
 const RELAY_DATA_DIR = process.env.RELAY_DATA_DIR || 'data/relay';
 if (!(TTL_SECONDS > 0 && Number.isSafeInteger(TTL_SECONDS * 1000)) ||
-    !(ACK_TOMBSTONE_TTL_SECONDS > 0 && Number.isSafeInteger(ACK_TOMBSTONE_TTL_SECONDS * 1000 + Date.now()))) {
+    ![ACK_TOMBSTONE_TTL_SECONDS, GROUP_MEMBERSHIP_TTL_SECONDS, GROUP_MEMBERSHIP_EXPIRED_TOMBSTONE_TTL_SECONDS]
+      .every((ttl) => ttl > 0 && Number.isSafeInteger(ttl * 1000 + Date.now()))) {
   throw new Error('invalid relay retention configuration');
 }
 
@@ -60,16 +62,20 @@ function loadRetentionStore(Store) {
     throw new Error('retention_snapshot_unreadable');
   }
 }
+if (process.argv.length > 3 || (process.argv[2] !== undefined && process.argv[2] !== '--rollback-json')) {
+  throw new Error('invalid Relay startup argument');
+}
+const MembershipStore = process.argv[2] === '--rollback-json' ? RelayRollbackMembershipStore : RelayGroupMembershipStore;
+const groupMemberships = new MembershipStore(RELAY_DATA_DIR);
 const store = loadRetentionStore(RelayMessageStore);
 const blobs = new RelayBlobStore(RELAY_DATA_DIR); // blobId -> { blob, insertedAtMs }
 const blobUploads = new RelayBlobUploadStore(RELAY_DATA_DIR); // uploadKey -> { meta, chunks: Map<int, Buffer>, insertedAtMs }
-const groupMemberships = new RelayGroupMembershipStore(RELAY_DATA_DIR); // groupId -> { ownerPeerId, memberPeerIds:Set<string>, updatedAtMs, provisional?: boolean }
 const acked = loadRetentionStore(RelayAckTombstoneStore);
 
 const nowMs = () => Date.now();
 const {
   signedExpiry, storeEnvelope, acknowledge, restoreRetention, pruneRecipient, pruneBlobs,
-  pruneGroupMemberships, prunePersistentState,
+  pruneGroupMembership, pruneGroupMemberships, prunePersistentState,
 } = createRelayLifecycle({
   store, blobs, blobUploads, groupMemberships, acked, nowMs,
   ttlSeconds: TTL_SECONDS, maxMessageTtlSeconds, uploadTtlSeconds: UPLOAD_TTL_SECONDS,
@@ -84,17 +90,65 @@ try {
   protocolEvent('relay', 'restore', 'failed', 'retention_migration_failed', restoreId);
   throw new Error('retention_migration_failed');
 }
-registerRelayMetaRoutes(app, { sourceMetadata, nowMs, maxMessageTtlSeconds });
+registerRelayMetaRoutes(app, { sourceMetadata, nowMs, maxMessageTtlSeconds, isReady: () => groupMemberships.ready });
 
 
-registerRelayDataRoutes(app, { store, blobs, blobUploads, groupMemberships, nowMs, signedExpiry, storeEnvelope, acknowledge, pruneRecipient, pruneBlobs, pruneGroupMemberships, uploadKey, normalizePeerIdList, parseBase64, buildEnvelopeSignaturePayload, buildGroupEnvelopeSignaturePayload, buildGroupMembersSignaturePayload, buildGroupAdminDelegationPayload, buildOwnerGroupMembersV2SignaturePayload, buildDelegatedGroupMembersSignaturePayload, buildBlobSignaturePayload, buildAckSignaturePayload, verifyEd25519Signature });
+registerRelayDataRoutes(app, { store, blobs, blobUploads, groupMemberships, nowMs, signedExpiry, storeEnvelope, acknowledge, pruneRecipient, pruneBlobs, pruneGroupMembership, uploadKey, normalizePeerIdList, parseBase64, buildEnvelopeSignaturePayload, buildGroupEnvelopeSignaturePayload, buildGroupMembersSignaturePayload, buildGroupAdminDelegationPayload, buildOwnerGroupMembersV2SignaturePayload, buildDelegatedGroupMembersSignaturePayload, buildBlobSignaturePayload, buildAckSignaturePayload, verifyEd25519Signature });
 
-app.listen(PORT, () => {
+app.use((error, _req, res, next) => {
+  if (!(error instanceof RosterStorageError)) return next(error);
+  protocolEvent('relay', 'request', 'failed', error.reason, res.locals.retentionOperation, 'relay_roster_storage');
+  return res.status(503).json({ error: 'membership persistence unavailable' });
+});
+
+const initialSweep = prunePersistentState();
+const server = app.listen(PORT, () => {
   console.log(`[relay] listening on :${PORT}`);
 });
 
-setInterval(() => {
-  prunePersistentState();
-}, 60_000).unref();
+let drainTimer;
+let drainId;
+function emitDrain(result, reason) {
+  protocolEvent('relay', 'sweep', result, reason, drainId, 'relay_roster_storage');
+}
 
-prunePersistentState();
+function scheduleRosterDrain(count) {
+  if (MembershipStore !== RelayGroupMembershipStore || drainTimer) return;
+  if (count < ROSTER_SWEEP_LIMIT) {
+    if (drainId) {
+      emitDrain('ok', 'roster_gc_drained');
+      drainId = undefined;
+    }
+    return;
+  }
+  if (!drainId) {
+    drainId = randomUUID();
+    emitDrain('started', 'roster_gc_backlog');
+  }
+  drainTimer = setTimeout(() => {
+    drainTimer = undefined;
+    runSweep(pruneGroupMemberships);
+  }, 250).unref();
+}
+
+function runSweep(sweep) {
+  try {
+    scheduleRosterDrain(sweep());
+  } catch (error) {
+    protocolEvent('relay', 'sweep', 'failed',
+      error instanceof RosterStorageError ? error.reason : 'retention_sweep_unavailable',
+      drainId, 'relay_roster_storage');
+    drainId = undefined;
+  }
+}
+scheduleRosterDrain(initialSweep);
+const pruneTimer = setInterval(() => runSweep(prunePersistentState), 60_000).unref();
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => {
+    clearInterval(pruneTimer);
+    clearTimeout(drainTimer);
+    if (drainId) emitDrain('deferred', 'roster_gc_shutdown');
+    server.close(() => groupMemberships.close());
+  });
+}

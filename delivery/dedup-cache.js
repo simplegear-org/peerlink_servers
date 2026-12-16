@@ -83,13 +83,17 @@ export function createDedupCache({ ttlSeconds, normalizeTokenInput }) {
     if (cache.has(key)) {
       return { deduped: true, key };
     }
-    cache.set(key, Date.now() + resolvedTtlSeconds * 1000);
-    return { deduped: false, key };
+    const expiresAt = Date.now() + resolvedTtlSeconds * 1000;
+    cache.set(key, expiresAt);
+    return { deduped: false, key, expiresAt };
   }
 
   return {
     cache,
     cleanup,
     tryAcquire,
+    release({ key, expiresAt }) {
+      if (key && expiresAt !== undefined && cache.get(key) === expiresAt) cache.delete(key);
+    },
   };
 }

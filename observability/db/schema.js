@@ -2,6 +2,13 @@
 import { APPLICATION_VERSION_SCHEMA_SQL } from './application-versions.js';
 
 export const SCHEMA_SQL = `
+create table if not exists push_control_wake_slots (
+  slot integer primary key check (slot >= 0 and slot < 4096),
+  digest text not null,
+  lease uuid not null,
+  expires_at timestamptz not null
+);
+
 create table if not exists observed_servers (
   id bigserial primary key,
   normalized_url text not null unique,

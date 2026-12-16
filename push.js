@@ -25,6 +25,7 @@ import {
   buildPushEventDedupBody,
   createDedupCache,
 } from './delivery/dedup-cache.js';
+import { acquireControlWake, controlWakeScope, releaseControlWake } from './delivery/control-wake-claim.js';
 import { createPushProviders } from './delivery/providers.js';
 import { registerModerationRoutes } from './moderation/routes.js';
 import { moderationPolicyMessage, normalizeModerationAction, normalizeModerationStatus } from './moderation/workflow.js';
@@ -956,6 +957,27 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
     observability.recordPushEvent({ payload, delivery, deduped: true });
     return res.json({ ok: true, deduped: true, sent: 0, failed: 0 });
   }
+  const wakeScope = controlWakeScope(senderUserId, accessAllowedRecipients.allowed, payload);
+  const wakePool = wakeScope && observability.dbReady ? observability.pool : null;
+  let wakeClaim;
+  if (wakeScope && !wakePool) {
+    protocolEvent('push', 'admission', 'deferred', 'wake_storage_unavailable', operationId, 'push_control_wake');
+  }
+  if (wakePool) {
+    try {
+      wakeClaim = await acquireControlWake(wakePool, wakeScope);
+    } catch {
+      protocolEvent('push', 'admission', 'deferred', 'wake_storage_unavailable', operationId, 'push_control_wake');
+    }
+    if (wakeClaim?.coalesced) {
+      // The durable lease owns the window. Keep no independent local lease
+      // that could outlive a provider failure in the process doing the send.
+      dedup.release(dedupResult);
+      protocolEvent('push', 'admission', 'skipped', 'duplicate_wake', operationId, 'push_control_wake');
+      observability.recordPushEvent({ payload, delivery, deduped: true });
+      return res.json({ ok: true, deduped: true, sent: 0, failed: 0 });
+    }
+  }
   observability.recordPushEvent({ payload, delivery });
   const standardTargets = delivery.standard
     ? deviceRegistry.getActiveTokensForUsers(accessAllowedRecipients.allowed)
@@ -1223,6 +1245,19 @@ app.post('/events/push', requireAuth, requireSignedRequest(buildPushEventSignatu
   }
   const sent = standardSent + voipSent;
   const failed = standardFailed + voipFailed;
+  if (wakeScope) {
+    const result = failed ? (sent ? 'deferred' : 'failed') : sent ? 'ok' : 'skipped';
+    const reason = failed ? (sent ? 'provider_partial_failure' : 'provider_failure') : sent ? 'provider_accepted' : 'no_targets';
+    protocolEvent('push', 'completion', result, reason, operationId, 'push_control_wake');
+  }
+  if (wakeScope && sent === 0) {
+    dedup.release(dedupResult);
+    try {
+      if (wakePool) await releaseControlWake(wakePool, wakeClaim);
+    } catch {
+      protocolEvent('push', 'recovery', 'deferred', 'wake_storage_unavailable', operationId, 'push_control_wake');
+    }
+  }
   if (keyWake) {
     protocolEvent('push', 'delivery', failed ? 'failed' : sent ? 'ok' : 'skipped',
       failed ? 'provider_failure' : sent ? 'silent_group_key_wake' : 'no_targets', operationId);

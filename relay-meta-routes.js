@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-export function registerRelayMetaRoutes(app, { sourceMetadata, nowMs, maxMessageTtlSeconds }) {
-  app.get('/health', (_req, res) => res.json({ ok: true, ts: nowMs(), source: sourceMetadata }));
+export function registerRelayMetaRoutes(app, { sourceMetadata, nowMs, maxMessageTtlSeconds, isReady }) {
+  app.get('/health', (_req, res) => {
+    const ok = isReady();
+    return res.status(ok ? 200 : 503).json({ ok, ts: nowMs(), source: sourceMetadata });
+  });
   app.get('/.well-known/peerlink-source', (_req, res) => res.json(sourceMetadata));
   app.get('/relay/capabilities', (_req, res) => res.json({
     ok: true, service: 'peerlink-relay', protocolVersion: '1', source: sourceMetadata,

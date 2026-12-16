@@ -4,7 +4,7 @@ import { protocolEvent } from './observability/protocol-events.js';
 import { envelopeKey } from './relay-validation.js';
 
 export const MAX_MESSAGE_TTL_SECONDS = 2592000;
-const MAX_FUTURE_SKEW_MS = 120000;
+export const MAX_FUTURE_SKEW_MS = 120000;
 
 export function createRelayLifecycle({
   store, blobs, blobUploads, groupMemberships, acked, nowMs,
@@ -146,22 +146,48 @@ export function createRelayLifecycle({
     acked.rewriteEntries((_key, tombstone) => tombstone.expiresAtMs <= now ? null : tombstone);
   }
 
+  function pruneMembership(membership, now) {
+    const previousWrites = membership.recentRosterWrites;
+    const liveWrites = previousWrites?.some(({ expiresAtMs }) => expiresAtMs <= now)
+      ? previousWrites.filter(({ expiresAtMs }) => expiresAtMs > now)
+      : previousWrites;
+    if (Number.isFinite(membership.expiredAtMs)) {
+      if (membership.expiredAtMs < now - groupMembershipExpiredTombstoneTtlSeconds * 1000 &&
+          !liveWrites?.length) return null;
+    } else if (!Number.isFinite(membership.updatedAtMs) ||
+        membership.updatedAtMs < now - groupMembershipTtlSeconds * 1000) {
+      const { ownerPeerId, ownerSigningKey, ownerDelegationVersion, ownerGrantScope, lastRosterWrite } = membership;
+      return ownerSigningKey
+        ? { expiredAtMs: now, ownerPeerId, ownerSigningKey, ownerDelegationVersion, ownerGrantScope,
+          lastRosterWrite, recentRosterWrites: liveWrites }
+        : { expiredAtMs: now };
+    }
+    return liveWrites === previousWrites ? membership : { ...membership, recentRosterWrites: liveWrites };
+  }
+
+  function pruneGroupMembership(groupId) {
+    const existing = groupMemberships.get(groupId);
+    if (!existing) return;
+    const current = pruneMembership(existing, nowMs());
+    if (current === null) groupMemberships.delete(groupId);
+    else if (current !== existing) groupMemberships.set(groupId, current);
+    return current ?? undefined;
+  }
+
   function pruneGroupMemberships() {
     const now = nowMs();
-    for (const [groupId, membership] of groupMemberships.entries()) {
-      if (Number.isFinite(membership.expiredAtMs)) {
-        if (membership.expiredAtMs < now - groupMembershipExpiredTombstoneTtlSeconds * 1000) groupMemberships.delete(groupId);
-      } else if (!Number.isFinite(membership.updatedAtMs) || membership.updatedAtMs < now - groupMembershipTtlSeconds * 1000) {
-        groupMemberships.set(groupId, { expiredAtMs: now });
-      }
-    }
+    return groupMemberships.sweep(now, now - groupMembershipTtlSeconds * 1000 - 1,
+      now - groupMembershipExpiredTombstoneTtlSeconds * 1000 - 1, pruneMembership);
   }
 
   function prunePersistentState() {
     for (const recipient of store.keys()) pruneRecipient(recipient);
-    pruneBlobs(); pruneUploads(); pruneAckTombstones(); pruneGroupMemberships();
+    pruneBlobs(); pruneUploads(); pruneAckTombstones();
+    const rosterCount = pruneGroupMemberships();
+    groupMemberships.checkpoint();
+    return rosterCount;
   }
 
   return { signedExpiry, storeEnvelope, acknowledge, restoreRetention, pruneRecipient, pruneBlobs,
-    pruneUploads, pruneAckTombstones, pruneGroupMemberships, prunePersistentState };
+    pruneUploads, pruneAckTombstones, pruneGroupMembership, pruneGroupMemberships, prunePersistentState };
 }

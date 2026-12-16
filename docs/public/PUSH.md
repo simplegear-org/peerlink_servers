@@ -1,5 +1,10 @@
 # PeerLink Push
 
+Validate a Push update independently of Relay storage upgrades. Acceptance
+includes existing PostgreSQL registrations, real APNs/FCM delivery to legacy
+devices, absence of alert and badge effects for silent control wakes, and
+delivery through Relay polling when a wake cannot be delivered.
+
 Push service for PeerLink. Stores device tokens and sends remote push:
 - message/update events via FCM/APNs with server-side access-policy filtering
 - incoming call events via data-only FCM and APNs VoIP (auto-selected by server)
@@ -28,6 +33,11 @@ Public ports:
 - `443/tcp` (`push-proxy` TLS termination for push API)
 
 ## Updating a Deployed Push Stack
+
+Push has a separate rollout from Relay storage. Validate the existing
+PostgreSQL schema and registration upgrade, then confirm APNs and FCM delivery
+using installed clients. Include visible chat notifications, silent control
+wakes and badge behavior. The health endpoint reports provider configuration.
 
 For servers that keep this checkout on the host, apply an update with one command:
 
@@ -199,6 +209,15 @@ Older clients that do not send this endpoint remain compatible while
 Returns registered devices for one user.
 
 ### `POST /events/push`
+
+Single-recipient silent control wakes use a 15-second lease in the existing
+PostgreSQL database, bounded to 4096 slots. The scope includes sender,
+recipient, group and key epoch. Collision or storage unavailability uses
+the process-local dedup path. Complete provider failure or zero targets
+releases the claim. The endpoint returns 502 with `push_send_failed` when
+all attempted providers fail and 200 for acceptance, partial success,
+deduplication and zero targets. The `sent` count records provider submission.
+Clients recover control delivery through the durable Relay envelope and polling.
 
 Universal signed fanout endpoint for all app push events.
 

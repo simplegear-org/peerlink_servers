@@ -1,5 +1,19 @@
 # PeerLink Relay
 
+## Архитектурное решение 2026-12-13 — Lightweight Federated Transport
+
+Серверы — независимый транспорт, включая будущую передачу ordinary/control
+envelope между непересекающимися пулами. Приложения владеют составом групп,
+ролями, ревизиями, разрешением конфликтов и ключами. Relay выполняет
+authenticated routing, durable STORE/FETCH/ACK, bounded retry, TTL, dedup,
+quotas и транспортную проверку identity/signature/access. Legacy roster —
+производный cache для transport admission, не источник истины.
+Нельзя ослаблять действующие проверки без безопасной совместимой замены.
+Server-authoritative roster, Raft/Multi-Raft, per-group consensus/heartbeat,
+server key-epoch decisions и глобальная репликация отменены.
+Целевой контракт не означает, что federation уже реализована.
+
+
 PeerLink relay service for signed envelope delivery and encrypted blob transport.
 
 https://github.com/simplegear-org/peerlink_servers.git
@@ -41,7 +55,30 @@ already published version tag cannot be repaired in place.
 `relay-storage.js` persists relay messages, blobs, incomplete chunk uploads,
 group membership and ACK tombstones in `RELAY_DATA_DIR` (default
 `data/relay`). Docker Compose uses the `relay-data` named volume, so ordinary
-container recreation does not erase relay replicas.
+container recreation does not erase relay replicas. The group membership
+cache uses an embedded SQLite database in the same volume. Relay owns a
+single writer and commits with WAL and FULL synchronization. It checks expiry on
+group access and uses indexed background sweeps of up to 64 rows. When a batch
+fills, the SQLite writer schedules another after 250 ms and shares capacity
+across the active, tombstone and replay expiry queues. Message,
+blob, upload and ACK persistence keep their existing formats.
+
+Upgrades must stop the previous Relay before opening the volume. The first
+startup verifies the existing JSON snapshot, builds and verifies the SQLite
+database, and durably records activation before serving HTTP. The source JSON
+is retained as a historical copy. A missing or unreadable active store fails
+readiness. At startup and export, Relay checks the WAL header and complete
+frames of the current generation before SQLite recovery. [SQLite WAL format](https://sqlite.org/fileformat2.html#walformat)
+
+For emergency JSON operation, stop the SQLite writer and run
+`node tools/export_relay_roster.js SOURCE_VOLUME DESTINATION --rollback-volume`.
+Start the matching `relay-rollback` image with `RELAY_DATA_DIR` pointing to the
+published `DESTINATION/relay` directory. It uses the same HTTP and retention
+paths and durably rewrites the JSON roster on mutation. It requires a prepared
+volume and refuses one already activated by SQLite. To return to SQLite,
+stop the JSON writer and start the matching `relay` image on the current
+JSON volume so it imports all intervening writes. The emergency writer loads
+the roster into memory and requires sizing against the actual volume.
 
 Messages, blobs and upload metadata snapshots are written through a
 same-directory temporary file, `fsync` and atomic rename. Each incomplete
@@ -74,7 +111,8 @@ deadline. Senders must keep the original timestamp/signature during replay.
 | Client envelope | Signed TTL in seconds |
 | --- | ---: |
 | Encrypted direct groupKey or groupKeyAck | 2592000 |
-| groupKeyRequest or ordinary chat | 86400 |
+| Receipt, account membership or revocation | 2592000 |
+| Ordinary chat, media, groupKeyRequest, delete or group membership | 86400 |
 
 Relay treats payloads as opaque. Blob uploads (including 30-day prekey bundles),
 media chunks and membership use their existing independent retention policies.
@@ -303,7 +341,14 @@ Internal API auth:
 
 ### `POST /relay/group/members/update`
 
-Updates authoritative group membership on relay.
+Relay retains up to 256 live roster signatures per group until their signed
+expiry. The latest exact duplicate remains idempotent when the window is
+full. A new signature receives HTTP 429 before admission if no slot is
+available. Superseded live signatures are rejected across restart. The
+shared GC sweep compacts expired entries in a single snapshot write. Group
+store checks membership expiry for its requested group.
+
+Updates the local membership snapshot on a Relay replica.
 
 Required body fields:
 
@@ -312,14 +357,18 @@ Required body fields:
 - `groupId` (string)
 - `ownerPeerId` (string)
 - `memberPeerIds` (array of peerIds)
-- `ts` (number, unix ms)
-- `ttl` (number, seconds)
+- `ts` (integer, Unix ms)
+- `ttl` (integer, 1–2,592,000 seconds)
 - `sig` (base64 Ed25519 signature)
 - `signingPub` (base64 Ed25519 public key, 32 bytes)
 
 Signature payload for verification:
 
 Owner update: `id|from|groupId|ownerPeerId|member1,member2,...|ts|ttl`.
+The signed admission window ends at `ts + ttl * 1000`. The replica admits
+timestamps up to 120 seconds ahead and accepts an exact repeat of the latest
+live write without refreshing membership retention. Re-establishing expired
+membership requires a freshly signed owner write.
 
 An owner that sets or revokes administrator delegations also sends integer
 `delegationVersion >= 0`; that value is part of its v3 signed payload:
@@ -331,8 +380,8 @@ Delegated administrator update additionally carries `memberAction` (`add` or
 owner-signed token containing `groupId`, `adminPeerId`, exactly the permitted
 membership actions, expiry, version, and `protectedPeerIds`. The relay verifies
 the owner signature on the token and the administrator signature on the v2
-update payload, requires an exact membership delta, and rejects changes to the
-owner or any protected peer. The relay does not persist an administrator list.
+update payload, requires a current member and an exact membership delta, and
+rejects changes to the owner or any protected peer.
 
 `adminDelegation` fields:
 
@@ -347,9 +396,9 @@ The owner signature payload is:
 `v1|groupId|adminPeerId|permission1,permission2,...|expiresAtMs|delegationVersion|protectedPeer1,protectedPeer2,...`
 
 PeerLink clients issue these tokens with `expiresAtMs` set 999 days after
-issuance. `delegationVersion` is owned and advanced only by the group-owner
-client; relay verifies it as part of the signed token but does not persist or
-compare the numeric value.
+issuance. The owner advances `delegationVersion`. Each replica records the
+latest accepted version, including a version with an empty set of grants,
+and declines older versions.
 
 The administrator signs the complete v2 update, including the delegation
 identity:
@@ -358,18 +407,57 @@ identity:
 
 Every peer-id and permission list in these payloads is canonicalized as
 trimmed, unique, lexicographically sorted values before signing or checking.
-The owner advances the signed `delegationVersion` locally in a v3 owner
-membership update and includes `adminDelegations`: the complete current set of
-owner-signed administrator tokens. Relay does not store or compare the version;
-it retains only the current token identities (signature, expiry, and embedded
-version) with membership to reject a removed or replaced administrator token.
-Consequently, removing an administrator is atomic: its old token no longer
-matches the owner-published current token set.
+An owner v3 update includes `adminDelegations`, the complete current set of
+owner-signed administrator tokens. Each token's signed protected list
+identifies the owner and all admins in a nonempty set. Relay records a local
+scope commitment for every accepted versioned set, including an explicit
+empty set. Renewal at the same version preserves the administrator set.
+Changing a committed set requires a higher version. The scope survives
+restart, the expiry tombstone and compatible rollback. A legacy v1 owner
+update preserves the established scope, grants and version. An older row
+with no scope and no retained administrators leaves the scope unknown.
+Owner v3 signs the roster and version. Authenticating completeness
+of an empty set on first sight or at a new version requires a signed
+commitment to the entire grant array.
 
 If the relay only has provisional membership created by `/relay/group/store`,
 this signed owner update replaces the provisional owner. Once an owner update
 has been accepted, further updates with a different `ownerPeerId` are rejected
-with `409 owner mismatch`.
+with `409 owner mismatch`. A replica pins the key after its first accepted
+signed owner write and retains the pin and version through the expiry
+tombstone. This is continuity for the local record. Initial owner and
+delegated actor keys still require an independent identity binding to
+establish identity. The legacy request carries the signing public key.
+It omits the identity bundle and the nonce needed to verify the existing
+PeerLink PeerID derivation.
+
+Each replica retains up to 256 live roster replay entries per group.
+It acknowledges the current authorized operation when published clients sign
+the same operation and contents again with a fresh timestamp. The response
+preserves the stored expiry and consumes no extra slot. A legacy owner whose
+outbox regenerates tokens can receive the same receipt for the current
+operation when its roster payload and persisted grant policies match and the
+original grants are live. A replacement token in this retry must carry the
+expiry derived from the new signed timestamp and the legacy 999-day lifetime.
+
+An admin can use the original token or an equivalent later token signed by
+the pinned owner key. The Relay checks the committed group, admin, version,
+permissions and protected-member list, the admin's current membership, both
+signatures and the requested membership delta. The earlier of the token and
+local grant expiries limits admission. An owner renewal is a distinct signed
+operation. The retry keeps the original grant and stores no token aliases.
+Records imported without a per-admin policy continue to accept the original
+token and return HTTP 409 for a changed token in a known owner retry. A fresh
+owner grant write records the policy. A replica receiving an operation for
+the first time uses the expiry of the token it receives.
+
+A retained superseded signature or known operation returns HTTP 409. A full
+window returns HTTP 429 until entries expire. The replay fence persists across
+restart, compatible JSON rollback and active membership expiry. Once a replay
+entry expires, a fresh signature may be treated as a new request. A snapshot from an older Relay brings
+forward its latest signature only. Replica-local receipts confirm storage and
+group membership ordering remains a client responsibility. A replica that
+never saw an operation cannot infer its causal order from a new timestamp.
 
 ### `POST /relay/blob/upload`
 
@@ -512,9 +600,9 @@ Signature payload for verification:
    volume and registry. Verify health, signed legacy fanout, versioned alert
    and data-only delivery to test devices before enabling client hints.
 4. If readiness or restore fails, stop the rollout at that node and preserve
-   its volume. An older Relay may prune long-lived rows on startup. Use a
-   consistent backup in an isolated volume for rollback validation and reconcile
-   post-backup writes before resuming. Never clear the live volume.
+   its volume. Use a verified offline export and the compatible JSON writer if
+   the active store can be read. An older image may drop transport fences or
+   prune long-lived rows. Keep the current volume for recovery.
 
 ```bash
 npm ci
